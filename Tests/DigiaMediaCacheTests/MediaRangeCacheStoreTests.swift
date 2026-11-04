@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import DigiaMediaCache
@@ -388,5 +389,78 @@ struct MediaRangeCacheStoreTests {
     func mimeTypeMapsToUTI() {
         #expect(mediaCacheUTI(forMimeType: "video/mp4") == "public.mpeg-4")
         #expect(mediaCacheUTI(forMimeType: nil) == "public.data")
+    }
+
+    // Guards the signing filter in `mediaCacheIdentity(for:)`.
+    @Test("two signatures of the same URL share one entry")
+    func twoSignaturesShareOneEntry() async throws {
+        let fake = FakeRangeFetchClient()
+        let first = URL(string: "https://cdn.example.com/video.mp4?X-Amz-Signature=aaa&X-Amz-Expires=60")!
+        let second = URL(string: "https://cdn.example.com/video.mp4?X-Amz-Signature=bbb&X-Amz-Expires=90")!
+        let body = patternBody(count: 256)
+        await fake.setBehavior(url: first, body: body)
+        await fake.setBehavior(url: second, body: body)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = try await store.read(url: first, offset: 0, length: 64)
+        let replay = try await store.read(url: second, offset: 0, length: 64)
+
+        #expect(replay == body.subdata(in: 0 ..< 64))
+        #expect(await fake.callCount() == 1)
+    }
+
+    @Test("a query that selects different bytes keeps its own entry")
+    func contentQueryKeepsItsOwnEntry() {
+        let low = URL(string: "https://cdn.example.com/video.mp4?quality=low&token=a")!
+        let high = URL(string: "https://cdn.example.com/video.mp4?quality=high&token=a")!
+        #expect(mediaCacheKey(for: low) != mediaCacheKey(for: high))
+    }
+
+    // Guards the `.m3u8` check in `MediaResourceLoader.isCacheable(_:)`.
+    @Test("HLS bypasses the cache")
+    func hlsBypassesTheCache() {
+        let hls = URL(string: "https://cdn.example.com/live/index.m3u8?token=a")!
+        #expect(!MediaResourceLoader.isCacheable(hls))
+        #expect(MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/video.mp4")!))
+        let item = MediaResourceLoader().playerItem(for: hls)
+        #expect((item?.asset as? AVURLAsset)?.url == hls)
+    }
+}
+
+// MARK: - HTTP status
+
+/// Answers every request with a 404 HTML page.
+private final class NotFoundProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("<html>not found</html>".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@Suite("Media range fetch client", .tags(.media, .unit))
+struct URLSessionRangeFetchClientTests {
+    // Guards the status check that runs before the MIME gate in `URLSessionRangeFetchClient.fetch`.
+    @Test("an HTTP error page fails with its status, not as unsupported markup")
+    func httpErrorFailsWithItsStatus() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NotFoundProtocol.self]
+        let client = URLSessionRangeFetchClient(session: URLSession(configuration: configuration))
+
+        do {
+            _ = try await client.fetch(url: URL(string: "https://cdn.example.com/missing.mp4")!, range: 0 ..< 2)
+            Issue.record("expected the fetch to fail")
+        } catch {
+            let nsError = error as NSError
+            #expect(nsError.domain == MediaResourceLoader.httpStatusErrorDomain)
+            #expect(nsError.code == 404)
+        }
     }
 }
