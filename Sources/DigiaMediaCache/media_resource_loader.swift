@@ -28,13 +28,25 @@ import Foundation
 /// Origin URLs are wrapped in the private `digia-media-cache` scheme (never
 /// touching the network, so no ATS exception is needed); the delegate runs on
 /// its own serial queue, never the main thread.
-public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
+/// Its mutable state is confined to `delegateQueue`, so it can be shared across threads.
+public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     public static let scheme = "digia-media-cache"
+
+    /// The error domain a loading request fails with when the origin answers an HTTP error
+    /// status; the code is the status. AVFoundation reports it as the player item's underlying
+    /// error.
+    public static let httpStatusErrorDomain = "tech.digia.engage.media.cache.http"
 
     /// Wraps an origin URL in the private cache scheme. Nil when the origin
     /// cannot be represented (the caller then loads it directly, uncached).
     public static func assetURL(for url: URL) -> URL? {
         URL(string: scheme + "://" + url.absoluteString)
+    }
+
+    /// False for HLS (`.m3u8`) and anything that is not a plain http(s) file.
+    public static func isCacheable(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
+        return url.pathExtension.lowercased() != "m3u8"
     }
 
     /// Recovers the origin URL from a wrapped asset URL. Nil for foreign URLs.
@@ -57,7 +69,10 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
     }
 
     /// Builds a player item that reads through the range cache.
+    /// HLS playlists and live streams bypass the cache: AVPlayer fetches their
+    /// segments itself, so the item is built from the origin URL.
     public func playerItem(for url: URL) -> AVPlayerItem? {
+        guard Self.isCacheable(url) else { return AVPlayerItem(url: url) }
         guard let assetURL = Self.assetURL(for: url) else { return nil }
         let asset = AVURLAsset(url: assetURL)
         asset.resourceLoader.setDelegate(self, queue: delegateQueue)
@@ -76,7 +91,7 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
 
     // MARK: - AVAssetResourceLoaderDelegate (all on delegateQueue)
 
-    internal func resourceLoader(
+    public func resourceLoader(
         _ resourceLoader: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
@@ -106,7 +121,7 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate 
         return true
     }
 
-    internal func resourceLoader(
+    public func resourceLoader(
         _ resourceLoader: AVAssetResourceLoader,
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {

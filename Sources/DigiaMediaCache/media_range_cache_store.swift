@@ -26,9 +26,31 @@ import Foundation
 
 /// Stable cache identity for a URL: the hex SHA-256 of its absolute string.
 internal func mediaCacheKey(for url: URL) -> String {
-    SHA256.hash(data: Data(url.absoluteString.utf8))
+    SHA256.hash(data: Data(mediaCacheIdentity(for: url).utf8))
         .map { String(format: "%02x", $0) }
         .joined()
+}
+
+/// Query parameters that sign or expire a URL without changing the bytes it
+/// names (S3 `X-Amz-*`, CloudFront `Signature`/`Expires`/`Key-Pair-Id`/`Policy`,
+/// Azure SAS `sig`/`se`, GCS/Firebase `token`). Matched case-insensitively.
+private let signingQueryNames: Set<String> = ["signature", "expires", "key-pair-id", "policy", "sig", "se", "token"]
+
+/// The URL a cache entry is keyed by: the URL with its signing and expiry query
+/// parameters removed, so two signatures of the same file share one entry.
+/// Every other query parameter is kept, because it may select different bytes.
+internal func mediaCacheIdentity(for url: URL) -> String {
+    guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        let items = components.queryItems, !items.isEmpty
+    else {
+        return url.absoluteString
+    }
+    let kept = items.filter { item in
+        let name = item.name.lowercased()
+        return !name.hasPrefix("x-amz-") && !signingQueryNames.contains(name)
+    }
+    components.queryItems = kept.isEmpty ? nil : kept
+    return components.url?.absoluteString ?? url.absoluteString
 }
 
 private final class DataCollector: @unchecked Sendable {
