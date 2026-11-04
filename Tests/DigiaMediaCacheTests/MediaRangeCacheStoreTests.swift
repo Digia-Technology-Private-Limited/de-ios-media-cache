@@ -408,6 +408,40 @@ struct MediaRangeCacheStoreTests {
 
         #expect(replay == body.subdata(in: 0 ..< 64))
         #expect(await fake.callCount() == 1)
+
+        // Azure SAS: a re-signed URL usually differs in `st`/`sv` as well as `sig`.
+        let sasFirst = URL(string: "https://cdn.example.com/sas.mp4?sv=2021-08-06&st=2026-11-01T00%3A00Z&se=2026-11-02&sp=r&sig=aaa")!
+        let sasSecond = URL(string: "https://cdn.example.com/sas.mp4?sv=2022-11-02&st=2026-11-03T00%3A00Z&se=2026-11-04&sp=r&sig=bbb")!
+        await fake.setBehavior(url: sasFirst, body: body)
+        await fake.setBehavior(url: sasSecond, body: body)
+        _ = try await store.read(url: sasFirst, offset: 0, length: 64)
+        let sasReplay = try await store.read(url: sasSecond, offset: 0, length: 64)
+
+        #expect(sasReplay == body.subdata(in: 0 ..< 64))
+        #expect(await fake.callCount() == 2)
+    }
+
+    // Guards `resetIfTotalLengthChanged(to:)` in `fetchAndStore`.
+    @Test("a file replaced behind a new signature drops the old bytes")
+    func replacedFileDropsOldBytes() async throws {
+        let fake = FakeRangeFetchClient()
+        let first = URL(string: "https://cdn.example.com/video.mp4?sig=aaa")!
+        let second = URL(string: "https://cdn.example.com/video.mp4?sig=bbb")!
+        let old = patternBody(count: 256)
+        let new = Data(repeating: 0xEE, count: 300)
+        await fake.setBehavior(url: first, body: old)
+        await fake.setBehavior(url: second, body: new)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = try await store.read(url: first, offset: 0, length: 128)
+        let tail = try await store.read(url: second, offset: 128, length: 64)
+        let whole = try await store.read(url: second, offset: 0, length: 300)
+
+        #expect(tail == new.subdata(in: 128 ..< 192))
+        // The old 0..<128 is gone: the whole read is the new file, fetched again from 0.
+        #expect(whole == new)
+        #expect(await fake.recordedRanges().filter { $0?.lowerBound == 0 }.count == 2)
     }
 
     @Test("a query that selects different bytes keeps its own entry")
@@ -415,13 +449,20 @@ struct MediaRangeCacheStoreTests {
         let low = URL(string: "https://cdn.example.com/video.mp4?quality=low&token=a")!
         let high = URL(string: "https://cdn.example.com/video.mp4?quality=high&token=a")!
         #expect(mediaCacheKey(for: low) != mediaCacheKey(for: high))
+        // The kept query keeps its encoding: a server reading `+` as a space sees two files.
+        let encoded = URL(string: "https://cdn.example.com/video.mp4?q=a%2Bb&sig=1")!
+        let plus = URL(string: "https://cdn.example.com/video.mp4?q=a+b&sig=2")!
+        #expect(mediaCacheIdentity(for: encoded) == "https://cdn.example.com/video.mp4?q=a%2Bb")
+        #expect(mediaCacheKey(for: encoded) != mediaCacheKey(for: plus))
     }
 
-    // Guards the `.m3u8` check in `MediaResourceLoader.isCacheable(_:)`.
+    // Guards the stream path checks in `MediaResourceLoader.isCacheable(_:)`.
     @Test("HLS bypasses the cache")
     func hlsBypassesTheCache() {
         let hls = URL(string: "https://cdn.example.com/live/index.m3u8?token=a")!
         #expect(!MediaResourceLoader.isCacheable(hls))
+        #expect(!MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/dash/stream.mpd")!))
+        #expect(!MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/smooth/video.ism/Manifest")!))
         #expect(MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/video.mp4")!))
         let item = MediaResourceLoader().playerItem(for: hls)
         #expect((item?.asset as? AVURLAsset)?.url == hls)
