@@ -98,6 +98,20 @@ internal final class CachedMediaFile {
         index.removeFragments(overlapping: range)
     }
 
+    /// Throws the stored bytes away when the origin now reports a different total
+    /// length: the file at this key was replaced (signatures are stripped from the
+    /// key, so a new signature can reach new bytes). Old and new bytes are never
+    /// stitched together. Returns whether the entry was reset.
+    @discardableResult
+    internal func resetIfTotalLengthChanged(to total: Int64) -> Bool {
+        guard total >= 0, let known = index.contentInfo, known.hasKnownLength, known.contentLength != total else {
+            return false
+        }
+        index.removeFragments(overlapping: 0 ..< Int64.max)
+        index.contentInfo = nil
+        return true
+    }
+
     /// Records playback metadata. Unlike VIMediaCache's `setContentInfo`, this
     /// never truncates the file: stored bytes are kept even if the server later
     /// reports a shorter length. First info wins; an unknown length is upgraded

@@ -33,24 +33,51 @@ internal func mediaCacheKey(for url: URL) -> String {
 
 /// Query parameters that sign or expire a URL without changing the bytes it
 /// names (S3 `X-Amz-*`, CloudFront `Signature`/`Expires`/`Key-Pair-Id`/`Policy`,
-/// Azure SAS `sig`/`se`, GCS/Firebase `token`). Matched case-insensitively.
-private let signingQueryNames: Set<String> = ["signature", "expires", "key-pair-id", "policy", "sig", "se", "token"]
+/// Azure SAS `sig`/`se`/`st`/`sp`/`sv`, GCS `GoogleAccessId`, Firebase `token`).
+/// Matched case-insensitively; a trailing `*` matches a prefix. Byte-identical to
+/// Android's `MEDIA_CACHE_SIGNING_QUERY_PARAMS` (media-cache `MediaCacheKeys.kt`).
+internal let mediaCacheSigningQueryParams: [String] = [
+    "x-amz-*",
+    "signature",
+    "expires",
+    "key-pair-id",
+    "policy",
+    "sig",
+    "se",
+    "st",
+    "sp",
+    "sv",
+    "token",
+    "googleaccessid",
+]
+
+private func isMediaCacheSigningParam(_ name: Substring) -> Bool {
+    guard !name.isEmpty else { return false }
+    let lower = name.lowercased()
+    return mediaCacheSigningQueryParams.contains { pattern in
+        pattern.hasSuffix("*") ? lower.hasPrefix(pattern.dropLast()) : lower == pattern
+    }
+}
 
 /// The URL a cache entry is keyed by: the URL with its signing and expiry query
 /// parameters removed, so two signatures of the same file share one entry.
-/// Every other query parameter is kept, because it may select different bytes.
+/// Works on the raw query segments, as Android's `mediaCacheKey` does: every
+/// other parameter is kept in order with its original encoding, because it may
+/// select different bytes (`q=a%2Bb` and `q=a+b` stay two entries).
 internal func mediaCacheIdentity(for url: URL) -> String {
-    guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-        let items = components.queryItems, !items.isEmpty
-    else {
-        return url.absoluteString
-    }
-    let kept = items.filter { item in
-        let name = item.name.lowercased()
-        return !name.hasPrefix("x-amz-") && !signingQueryNames.contains(name)
-    }
-    components.queryItems = kept.isEmpty ? nil : kept
-    return components.url?.absoluteString ?? url.absoluteString
+    let raw = url.absoluteString
+    guard let queryStart = raw.firstIndex(of: "?") else { return raw }
+    let fragmentStart = raw[queryStart...].firstIndex(of: "#")
+    let queryEnd = fragmentStart ?? raw.endIndex
+    let kept = raw[raw.index(after: queryStart) ..< queryEnd]
+        .split(separator: "&", omittingEmptySubsequences: false)
+        .filter { segment in
+            !isMediaCacheSigningParam(segment.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        }
+    let query = kept.joined(separator: "&")
+    let head = String(raw[..<queryStart])
+    let tail = fragmentStart.map { String(raw[$0...]) } ?? ""
+    return query.isEmpty ? head + tail : head + "?" + query + tail
 }
 
 private final class DataCollector: @unchecked Sendable {
@@ -334,6 +361,7 @@ public actor MediaRangeCacheStore {
         let headerRange: Range<Int64>? = length.map { offset ..< offset + $0 } ?? offset ..< Int64.max
         let result = try await client.fetch(url: url, range: headerRange)
         if let total = result.totalLength, total >= 0 {
+            entry.resetIfTotalLengthChanged(to: total)
             entry.updateContentInfo(MediaContentInfo(
                 contentType: mediaCacheUTI(forMimeType: result.contentType),
                 contentLength: total,

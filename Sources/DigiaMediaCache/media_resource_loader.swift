@@ -43,10 +43,15 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         URL(string: scheme + "://" + url.absoluteString)
     }
 
-    /// False for HLS (`.m3u8`) and anything that is not a plain http(s) file.
+    /// False for streams and anything that is not a plain http(s) file. A stream is
+    /// recognised by its path the way Android's Media3 `Util.inferContentType` does:
+    /// HLS `.m3u8`, DASH `.mpd`, Smooth Streaming `.ism`/`.isml` (optionally
+    /// `/Manifest`, `/Manifest(format=…)`), so both stacks bypass the same URLs.
     public static func isCacheable(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
-        return url.pathExtension.lowercased() != "m3u8"
+        let path = url.path.lowercased()
+        if path.hasSuffix(".m3u8") || path.hasSuffix(".mpd") { return false }
+        return path.range(of: #"\.isml?(/manifest(\(.+\))?)?$"#, options: .regularExpression) == nil
     }
 
     /// Recovers the origin URL from a wrapped asset URL. Nil for foreign URLs.
