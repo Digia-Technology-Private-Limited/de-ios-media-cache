@@ -184,7 +184,8 @@ struct MediaLoadingRequestTests {
 
         #expect(request.isFinished)
         #expect((request.terminalError as? URLError)?.code == .cancelled)
-        #expect(await fake.didObserveCancellation())
+        // With no reader left, the fetch is cancelled after the store's grace (2 s).
+        #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 
     @Test("loader serves two requests and goes idle when both finish")
@@ -230,7 +231,47 @@ struct MediaLoadingRequestTests {
 
         #expect(doomed.isFinished)
         #expect((doomed.terminalError as? URLError)?.code == .cancelled)
-        #expect(await fake.didObserveCancellation())
+        #expect(await waitUntil { await fake.didObserveCancellation() })
+    }
+
+    // Fails if a request that continues a cancelled one fetches its bytes again: the
+    // `candidate.cursor == offset` lookup in MediaRangeCacheStore.fetchRemote, or the orphan
+    // grace in `leave` (cancelling the fetch at once) (R8-05).
+    @Test("a request AVPlayer reopens where it cancelled the first one fetches no byte twice")
+    func reopenedRequestFetchesNoByteTwice() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let total = 300_000
+        let body = patternBody(count: total)
+        await fake.setBehavior(url: url, body: body, totalLength: Int64(total))
+        await fake.setChunking(size: 16_384, delayNanoseconds: 20_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = DispatchQueue(label: "digia.media.loader.test.\(UUID().uuidString)")
+        let loader = URLAssetLoader(url: url, store: store, queue: queue)
+
+        // A first view as AVPlayer opens it on the simulator: a 2-byte probe, then
+        // the rest to the end. Part way, AVPlayer cancels that request and asks again
+        // from the byte it stopped at.
+        await loader.add(FakeLoadingRequest(offset: 0, length: 2)).value
+        let first = FakeLoadingRequest(offset: 0, toEnd: true)
+        let firstTask = loader.add(first)
+        #expect(await waitUntil { first.receivedBytes.count >= 65_536 })
+        loader.remove(first)
+        await firstTask.value
+        let stoppedAt = first.receivedBytes.count
+        #expect(stoppedAt < total)
+        let second = FakeLoadingRequest(offset: Int64(stoppedAt), toEnd: true)
+        await loader.add(second).value
+
+        #expect(second.receivedBytes == body.subdata(in: stoppedAt ..< total))
+        #expect(second.terminalError == nil)
+        let ranges = await fake.recordedRanges().compactMap { $0 }
+        for (i, a) in ranges.enumerated() {
+            for b in ranges.dropFirst(i + 1) {
+                #expect(!a.overlaps(b), "\(a) and \(b) overlap: \(ranges)")
+            }
+        }
     }
 
     @Test("asset URL wraps and recovers the origin URL")

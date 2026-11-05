@@ -18,6 +18,8 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
     private var behaviors: [String: Behavior] = [:]
     private var calls: [(url: URL, range: Range<Int64>?)] = []
     private var delayNanoseconds: UInt64 = 0
+    private var chunkSize = 0
+    private var chunkDelayNanoseconds: UInt64 = 0
     private var failAllCalls = false
     private var observedCancellation = false
 
@@ -32,6 +34,13 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
 
     internal func setDelay(_ nanoseconds: UInt64) {
         delayNanoseconds = nanoseconds
+    }
+
+    /// Streams range bodies in `size`-byte chunks, one every `delayNanoseconds`, as a
+    /// network does, so a reader can be cancelled while a fetch is part way.
+    internal func setChunking(size: Int, delayNanoseconds: UInt64) {
+        chunkSize = size
+        chunkDelayNanoseconds = delayNanoseconds
     }
 
     internal func enableFailAllCalls() {
@@ -88,15 +97,36 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
         } else {
             slice = behavior.body
         }
+        let size = chunkSize
+        let pause = chunkDelayNanoseconds
         return RangeFetchResponse(
             contentType: behavior.contentType,
             totalLength: total,
             rangeSupported: true,
             chunks: AsyncThrowingStream { continuation in
-                if !slice.isEmpty {
-                    continuation.yield(slice)
+                guard size > 0 else {
+                    if !slice.isEmpty {
+                        continuation.yield(slice)
+                    }
+                    continuation.finish()
+                    return
                 }
-                continuation.finish()
+                let producer = Task {
+                    var start = 0
+                    while start < slice.count {
+                        do {
+                            try await Task.sleep(nanoseconds: pause)
+                        } catch {
+                            continuation.finish(throwing: error)
+                            return
+                        }
+                        let end = min(start + size, slice.count)
+                        continuation.yield(slice.subdata(in: start ..< end))
+                        start = end
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in producer.cancel() }
             }
         )
     }
@@ -314,7 +344,8 @@ struct MediaRangeCacheStoreTests {
         } catch {
             #expect(error is CancellationError)
         }
-        #expect(await fake.didObserveCancellation())
+        // With no reader left, the fetch is cancelled after the store's grace (2 s).
+        #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 
     @Test("process-wide one store per folder")
