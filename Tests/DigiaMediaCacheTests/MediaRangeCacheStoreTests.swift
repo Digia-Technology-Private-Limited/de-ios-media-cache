@@ -55,6 +55,10 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
         calls.map(\.range)
     }
 
+    private func noteCancellation() {
+        observedCancellation = true
+    }
+
     internal func didObserveCancellation() -> Bool {
         observedCancellation
     }
@@ -117,6 +121,7 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
                         do {
                             try await Task.sleep(nanoseconds: pause)
                         } catch {
+                            Task { await self.noteCancellation() }
                             continuation.finish(throwing: error)
                             return
                         }
@@ -345,6 +350,31 @@ struct MediaRangeCacheStoreTests {
             #expect(error is CancellationError)
         }
         // With no reader left, the fetch is cancelled after the store's grace (2 s).
+        #expect(await waitUntil { await fake.didObserveCancellation() })
+    }
+
+    // Fails if a fetch whose last reader completes its window gets no orphan timer: the arm in
+    // `deliver` (R9-02). The cancelled reader's own `leave` arms a timer that the join cancels.
+    @Test("a fetch whose last reader completed is cancelled after the grace; the others keep reading")
+    func completedLastReaderLeavesNoRunawayFetch() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let body = patternBody(count: 4_000)
+        await fake.setBehavior(url: url, body: body)
+        await fake.setChunking(size: 100, delayNanoseconds: 100_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let toEnd = Task { try await store.read(url: url, offset: 0, length: nil) }
+        #expect(await waitUntil { await fake.callCount() == 1 })
+        let bounded = Task { try await store.read(url: url, offset: 0, length: 250) }
+        // Let the bounded read join, then drop the to-end reader.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        toEnd.cancel()
+
+        #expect(try await bounded.value == body.subdata(in: 0 ..< 250))
+        #expect(await fake.callCount() == 1)
+        // The whole file would take 4 s. With no reader left, the fetch stops after the 2 s grace.
         #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 

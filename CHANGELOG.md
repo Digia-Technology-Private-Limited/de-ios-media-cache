@@ -8,7 +8,8 @@
 - Streams (HLS `.m3u8`, DASH `.mpd`, Smooth Streaming `.ism`/`.isml`, matched by path as Android does) and non-http(s) URLs bypass the cache.
 - An HTTP error status fails the loading request with `MediaResourceLoader.httpStatusErrorDomain` and the status as its code.
 - `MediaResourceLoader` is `Sendable`.
-- A loading request that starts at the next byte of a running fetch continues that fetch instead of fetching the bytes again. AVPlayer cancels its first to-end request part way through a first view and asks again from the byte it stopped at; that used to download the rest of the file twice. A cancelled request no longer cancels its fetch at once: the fetch keeps running for the requests still on it, and with none left it is cancelled after 2 s (or stops earlier at bytes already stored).
+- A loading request that starts at the next byte of a running fetch continues that fetch instead of fetching the bytes again. AVPlayer cancels its first to-end request part way through a first view and asks again from the byte it stopped at; that used to download the rest of the file twice. A cancelled request no longer cancels its fetch at once: the fetch keeps running for the requests still on it, and with none left it is cancelled after 2 s (or stops earlier at bytes already stored). The 2 s starts whenever the last reader leaves, whether it was cancelled or finished its window, so a fetch never runs on for nobody beyond that: an orphan costs at most 2 s more download, or less if its window ends sooner.
+- Fetches and readers are keyed by a counter instead of object addresses, so a cancellation queued for a finished fetch can't hit a newer one.
 
 ## 1.0.0
 
