@@ -97,6 +97,53 @@ private final class DataCollector: @unchecked Sendable {
     }
 }
 
+/// One network fetch of an entry's byte window, shared by every reader that
+/// continues it. Confined to `MediaRangeCacheStore`'s isolation.
+private final class SharedFetch {
+    let key: String
+    let start: Int64
+    /// Exclusive end of the fetched window; nil = to end of resource.
+    let windowEnd: Int64?
+    /// The next byte this fetch delivers.
+    var cursor: Int64
+    var readers: [ObjectIdentifier: FetchReader] = [:]
+    var task: Task<Void, Never>?
+    var orphanTimer: Task<Void, Never>?
+    /// Set when the fetch was cancelled or ended: it takes no new readers.
+    var closed = false
+
+    init(key: String, start: Int64, windowEnd: Int64?) {
+        self.key = key
+        self.start = start
+        self.windowEnd = windowEnd
+        self.cursor = start
+    }
+}
+
+/// One read on a shared fetch: the window it still needs and where its bytes go.
+/// Resumed exactly once. Confined to `MediaRangeCacheStore`'s isolation.
+private final class FetchReader {
+    var next: Int64
+    let end: Int64?
+    let onResponse: @Sendable (MediaContentInfo) -> Void
+    let onData: @Sendable (Data) -> Void
+    var emitted: Int64 = 0
+    var continuation: CheckedContinuation<Int64, any Error>?
+
+    init(next: Int64, end: Int64?, onResponse: @escaping @Sendable (MediaContentInfo) -> Void, onData: @escaping @Sendable (Data) -> Void) {
+        self.next = next
+        self.end = end
+        self.onResponse = onResponse
+        self.onData = onData
+    }
+
+    func resume(with result: Result<Int64, any Error>) {
+        let pending = continuation
+        continuation = nil
+        pending?.resume(with: result)
+    }
+}
+
 private final class StoreRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var stores: [String: MediaRangeCacheStore] = [:]
@@ -143,8 +190,13 @@ public actor MediaRangeCacheStore {
     private let maxBytes: Int64
     private let client: any RangeFetchClient
     private var files: [String: CachedMediaFile] = [:]
-    private var inFlight: [String: Task<Void, Error>] = [:]
-    private var active: Set<String> = []
+    private var fetches: [ObjectIdentifier: SharedFetch] = [:]
+    /// Serves and fetches running per key; an entry in use is never evicted.
+    private var active: [String: Int] = [:]
+    /// How long a fetch keeps running after its last reader left. AVPlayer cancels its first
+    /// to-end request part way and opens a new one where it stopped (0.5 s later in the R8-05
+    /// simulator run); that request continues this fetch instead of fetching the bytes again.
+    private static let orphanGraceNanoseconds: UInt64 = 2_000_000_000
 
     public init(folder: URL, maxBytes: Int64 = MediaRangeCacheStore.defaultMaxBytes, client: (any RangeFetchClient)? = nil) {
         self.folder = folder
@@ -179,8 +231,8 @@ public actor MediaRangeCacheStore {
     /// Serves a range progressively: stored bytes are emitted from disk and
     /// missing bytes are fetched and written as they arrive. `onData` receives
     /// exactly the requested window, in order. Cancelling the caller's task
-    /// cancels a fetch this call started; co-waiters sharing that fetch also
-    /// observe cancellation.
+    /// ends this read; the fetch it was on keeps running for other readers (see
+    /// `fetchRemote`).
     internal func serve(
         url: URL,
         offset: Int64,
@@ -191,8 +243,8 @@ public actor MediaRangeCacheStore {
         try Task.checkCancellation()
         let key = mediaCacheKey(for: url)
         let entry = try resolveEntry(url: url, key: key)
-        active.insert(key)
-        defer { active.remove(key) }
+        retain(key)
+        defer { release(key) }
         touch(entry)
 
         let start = max(0, offset)
@@ -295,10 +347,21 @@ public actor MediaRangeCacheStore {
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: entry.dataURL.path)
     }
 
-    /// Fetches one missing range. Concurrent readers of the same range share a
-    /// single fetch; if the reader that started it is cancelled, the shared
-    /// fetch is cancelled and co-waiters observe cancellation. Returns the
-    /// number of requested-window bytes emitted via `onData`.
+    private func retain(_ key: String) {
+        active[key, default: 0] += 1
+    }
+
+    private func release(_ key: String) {
+        let count = active[key, default: 0] - 1
+        active[key] = count > 0 ? count : nil
+    }
+
+    /// Fetches one missing range and returns the number of requested-window bytes
+    /// emitted via `onData`. A fetch of this entry whose next byte is `offset` is
+    /// continued instead of fetching again: that covers concurrent readers of one
+    /// range, and a request opened where a cancelled one stopped. A reader that is
+    /// cancelled leaves the fetch; the fetch is cancelled only when no reader is
+    /// left for `orphanGraceNanoseconds`.
     private func fetchRemote(
         url: URL,
         key: String,
@@ -307,84 +370,103 @@ public actor MediaRangeCacheStore {
         onResponse: @escaping @Sendable (MediaContentInfo) -> Void,
         onData: @escaping @Sendable (Data) -> Void
     ) async throws -> Int64 {
-        let dedupKey = key + "#" + String(offset) + "-" + (length.map(String.init) ?? "end")
-        if let existing = inFlight[dedupKey] {
-            try await existing.value
-            try Task.checkCancellation()
-            guard let entry = files[key] else { return 0 }
-            if let length {
-                guard let data = entry.read(offset: offset, length: length), !data.isEmpty else { return 0 }
-                onData(data)
-                return Int64(data.count)
+        try Task.checkCancellation()
+        let fetch = fetches.values.first { candidate in
+            candidate.key == key && !candidate.closed && candidate.cursor == offset
+                && (candidate.windowEnd.map { $0 > offset } ?? true)
+        } ?? startFetch(url: url, key: key, offset: offset, length: length)
+        let reader = FetchReader(next: offset, end: length.map { offset + $0 }, onResponse: onResponse, onData: onData)
+        let fetchID = ObjectIdentifier(fetch)
+        let readerID = ObjectIdentifier(reader)
+        return try await withTaskCancellationHandler(
+            operation: {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int64, any Error>) in
+                    reader.continuation = continuation
+                    fetch.readers[readerID] = reader
+                    fetch.orphanTimer?.cancel()
+                    fetch.orphanTimer = nil
+                }
+            },
+            onCancel: {
+                Task { await self.leave(fetchID: fetchID, readerID: readerID) }
             }
-            guard let data = entry.readToEnd(from: offset), !data.isEmpty else { return 0 }
-            onData(data)
-            return Int64(data.count)
+        )
+    }
+
+    private func startFetch(url: URL, key: String, offset: Int64, length: Int64?) -> SharedFetch {
+        let fetch = SharedFetch(key: key, start: offset, windowEnd: length.map { offset + $0 })
+        let fetchID = ObjectIdentifier(fetch)
+        fetches[fetchID] = fetch
+        retain(key)
+        fetch.task = Task {
+            await self.runFetch(fetchID: fetchID, url: url)
         }
-        let fetchTask = Task<Void, Error> {
-            try await self.fetchAndStore(url: url, key: key, offset: offset, length: length, onResponse: onResponse, onData: onData)
+        return fetch
+    }
+
+    /// A cancelled reader stops receiving bytes. The fetch goes on for the
+    /// readers still on it; with none left it is cancelled after the grace.
+    private func leave(fetchID: ObjectIdentifier, readerID: ObjectIdentifier) {
+        guard let fetch = fetches[fetchID], let reader = fetch.readers.removeValue(forKey: readerID) else { return }
+        reader.resume(with: .failure(CancellationError()))
+        guard fetch.readers.isEmpty else { return }
+        fetch.orphanTimer?.cancel()
+        fetch.orphanTimer = Task {
+            try? await Task.sleep(nanoseconds: Self.orphanGraceNanoseconds)
+            guard !Task.isCancelled else { return }
+            self.cancelIfOrphaned(fetchID: fetchID)
         }
-        inFlight[dedupKey] = fetchTask
-        do {
-            try await withTaskCancellationHandler(
-                operation: { try await fetchTask.value },
-                onCancel: { fetchTask.cancel() }
-            )
-        } catch {
-            inFlight[dedupKey] = nil
-            throw error
-        }
-        inFlight[dedupKey] = nil
-        guard let entry = files[key] else { return 0 }
-        if let length {
-            guard let data = entry.read(offset: offset, length: length), !data.isEmpty else { return 0 }
-            return Int64(data.count)
-        }
-        guard let data = entry.readToEnd(from: offset), !data.isEmpty else { return 0 }
-        return Int64(data.count)
+    }
+
+    private func cancelIfOrphaned(fetchID: ObjectIdentifier) {
+        guard let fetch = fetches[fetchID], fetch.readers.isEmpty else { return }
+        fetch.closed = true
+        fetch.task?.cancel()
     }
 
     /// Performs the fetch: records metadata, writes bytes as they arrive (never
-    /// exceeding the per-entry cap), and emits exactly the requested window.
-    /// A server that ignores Range answers 200 with the whole body, which is
-    /// saved as one complete file. Local I/O failures degrade to pass-through
-    /// serving instead of failing playback.
-    private func fetchAndStore(
-        url: URL,
-        key: String,
-        offset: Int64,
-        length: Int64?,
-        onResponse: @escaping @Sendable (MediaContentInfo) -> Void,
-        onData: @escaping @Sendable (Data) -> Void
-    ) async throws {
-        guard let entry = files[key] else { throw URLError(.unknown) }
-        let headerRange: Range<Int64>? = length.map { offset ..< offset + $0 } ?? offset ..< Int64.max
-        let result = try await client.fetch(url: url, range: headerRange)
-        if let total = result.totalLength, total >= 0 {
-            entry.resetIfTotalLengthChanged(to: total)
-            entry.updateContentInfo(MediaContentInfo(
-                contentType: mediaCacheUTI(forMimeType: result.contentType),
-                contentLength: total,
-                byteRangeAccessSupported: result.rangeSupported
-            ))
-            onResponse(entry.index.contentInfo ?? MediaContentInfo(
-                contentType: mediaCacheUTI(forMimeType: result.contentType),
-                contentLength: total,
-                byteRangeAccessSupported: result.rangeSupported
-            ))
-        } else if entry.index.contentInfo == nil {
-            let info = MediaContentInfo(
-                contentType: mediaCacheUTI(forMimeType: result.contentType),
-                byteRangeAccessSupported: result.rangeSupported
-            )
-            entry.updateContentInfo(info)
-            onResponse(info)
+    /// exceeding the per-entry cap), and hands each reader the bytes of its own
+    /// window. A server that ignores Range answers 200 with the whole body, which
+    /// is saved as one complete file. Local I/O failures degrade to pass-through
+    /// serving instead of failing playback. With no reader left, the fetch stops
+    /// at the first byte that is already stored.
+    private func runFetch(fetchID: ObjectIdentifier, url: URL) async {
+        guard let fetch = fetches[fetchID] else { return }
+        guard let entry = files[fetch.key] else {
+            finish(fetch, error: URLError(.unknown))
+            return
         }
-
-        let windowEnd: Int64? = length.map { offset + $0 }
-        var cursor = result.rangeSupported ? offset : 0
-        var writable = entry.maxStoredEnd <= maxBytes
+        let offset = fetch.start
         do {
+            let headerRange: Range<Int64>? = fetch.windowEnd.map { offset ..< $0 } ?? offset ..< Int64.max
+            let result = try await client.fetch(url: url, range: headerRange)
+            var info: MediaContentInfo?
+            if let total = result.totalLength, total >= 0 {
+                entry.resetIfTotalLengthChanged(to: total)
+                let received = MediaContentInfo(
+                    contentType: mediaCacheUTI(forMimeType: result.contentType),
+                    contentLength: total,
+                    byteRangeAccessSupported: result.rangeSupported
+                )
+                entry.updateContentInfo(received)
+                info = entry.index.contentInfo ?? received
+            } else if entry.index.contentInfo == nil {
+                let created = MediaContentInfo(
+                    contentType: mediaCacheUTI(forMimeType: result.contentType),
+                    byteRangeAccessSupported: result.rangeSupported
+                )
+                entry.updateContentInfo(created)
+                info = created
+            }
+            if let info {
+                for reader in fetch.readers.values {
+                    reader.onResponse(info)
+                }
+            }
+
+            var cursor = result.rangeSupported ? offset : 0
+            fetch.cursor = cursor
+            var writable = entry.maxStoredEnd <= maxBytes
             for try await chunk in result.chunks {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
@@ -397,23 +479,59 @@ public actor MediaRangeCacheStore {
                         writable = false
                     }
                 }
-                let sliceStart = max(chunkStart, offset)
-                let sliceEnd = windowEnd.map { min(cursor, $0) } ?? cursor
-                if sliceEnd > sliceStart {
-                    let from = Int(sliceStart - chunkStart)
-                    let to = Int(sliceEnd - chunkStart)
-                    let slice = chunk.subdata(in: from ..< to)
-                    onData(slice)
+                fetch.cursor = cursor
+                deliver(chunk, at: chunkStart, to: fetch)
+                if let windowEnd = fetch.windowEnd, cursor >= windowEnd {
+                    break
                 }
-                if let windowEnd, cursor >= windowEnd {
+                if fetch.readers.isEmpty, entry.index.contiguousEnd(from: cursor) > cursor {
                     break
                 }
             }
+            entry.persist()
+            finish(fetch, error: nil)
         } catch {
             entry.persist()
-            throw error
+            finish(fetch, error: error)
         }
-        entry.persist()
+    }
+
+    /// Hands each reader the part of `chunk` inside its window, in order. A
+    /// reader whose window is complete is finished with what it received.
+    private func deliver(_ chunk: Data, at chunkStart: Int64, to fetch: SharedFetch) {
+        let chunkEnd = chunkStart + Int64(chunk.count)
+        for (readerID, reader) in fetch.readers {
+            guard reader.next >= chunkStart, reader.next < chunkEnd else { continue }
+            let sliceEnd = reader.end.map { min(chunkEnd, $0) } ?? chunkEnd
+            if sliceEnd > reader.next {
+                reader.onData(chunk.subdata(in: Int(reader.next - chunkStart) ..< Int(sliceEnd - chunkStart)))
+                reader.emitted += sliceEnd - reader.next
+                reader.next = sliceEnd
+            }
+            if let end = reader.end, reader.next >= end {
+                fetch.readers[readerID] = nil
+                reader.resume(with: .success(reader.emitted))
+            }
+        }
+    }
+
+    /// Ends a fetch: every reader still on it gets what it received, or the
+    /// fetch's error.
+    private func finish(_ fetch: SharedFetch, error: (any Error)?) {
+        fetches[ObjectIdentifier(fetch)] = nil
+        fetch.closed = true
+        fetch.orphanTimer?.cancel()
+        fetch.orphanTimer = nil
+        release(fetch.key)
+        let readers = fetch.readers.values
+        fetch.readers.removeAll()
+        for reader in readers {
+            if let error {
+                reader.resume(with: .failure(error))
+            } else {
+                reader.resume(with: .success(reader.emitted))
+            }
+        }
     }
 
     private func evictIfNeeded() {
@@ -446,7 +564,7 @@ public actor MediaRangeCacheStore {
         )
         for (url, size, _) in entries where totalBytes > maxBytes {
             let entryKey = keyByName[url.lastPathComponent]
-            if let entryKey, active.contains(entryKey) {
+            if let entryKey, active[entryKey, default: 0] > 0 {
                 continue
             }
             if let entryKey, let entry = files[entryKey] {
