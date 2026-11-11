@@ -84,6 +84,18 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         return AVPlayerItem(asset: asset)
     }
 
+    /// Stops serving `item`'s requests. AVFoundation sends no `didCancel` for the requests of an
+    /// item it lets go, so without this the cache keeps reading the file, to its end, for requests
+    /// nobody will consume. Call it when a player drops or replaces `item`. Other items of the same
+    /// URL keep loading.
+    public func cancelLoading(for item: AVPlayerItem) {
+        guard let asset = item.asset as? AVURLAsset else { return }
+        let owner = ObjectIdentifier(asset.resourceLoader)
+        delegateQueue.async { [weak self] in
+            self?.loaders.values.forEach { $0.cancel(owner: owner) }
+        }
+    }
+
     public func cancelAll() {
         delegateQueue.async { [weak self] in
             guard let self else { return }
@@ -122,7 +134,7 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
             }
             loaders[key] = loader
         }
-        loader.add(AVAssetLoadingRequestAdapter(loadingRequest))
+        loader.add(AVAssetLoadingRequestAdapter(loadingRequest), owner: ObjectIdentifier(resourceLoader))
         return true
     }
 

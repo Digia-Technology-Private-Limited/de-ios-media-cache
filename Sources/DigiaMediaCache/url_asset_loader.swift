@@ -33,6 +33,8 @@ internal final class URLAssetLoader {
     private let store: MediaRangeCacheStore
     private let queue: DispatchQueue
     private var workers: [ObjectIdentifier: LoadingRequestWorker] = [:]
+    /// The item each worker serves, as its asset's resource loader; absent when not given.
+    private var owners: [ObjectIdentifier: ObjectIdentifier] = [:]
     internal var onIdle: (() -> Void)?
 
     private final class WeakLoader: @unchecked Sendable {
@@ -49,9 +51,10 @@ internal final class URLAssetLoader {
         workers.isEmpty
     }
 
-    /// Starts serving `request`. Returns the worker task (tests await it).
+    /// Starts serving `request` for `owner` (the asking asset's resource loader). Returns the
+    /// worker task (tests await it).
     @discardableResult
-    internal func add(_ request: any MediaLoadingRequest) -> Task<Void, Never> {
+    internal func add(_ request: any MediaLoadingRequest, owner: ObjectIdentifier? = nil) -> Task<Void, Never> {
         let worker = LoadingRequestWorker(store: store, url: url, request: request)
         let id = ObjectIdentifier(request.requestID)
         let queue = self.queue
@@ -63,6 +66,7 @@ internal final class URLAssetLoader {
             }
         }
         workers[id] = worker
+        owners[id] = owner
         return worker.start()
     }
 
@@ -72,14 +76,28 @@ internal final class URLAssetLoader {
         let id = ObjectIdentifier(request.requestID)
         guard let worker = workers[id] else { return }
         workers[id] = nil
+        owners[id] = nil
         worker.onDone = nil
         worker.cancel()
+        notifyIfIdle()
+    }
+
+    /// Cancels every worker serving `owner`, finishing its requests as cancelled. Other owners'
+    /// requests for the same URL go on.
+    internal func cancel(owner: ObjectIdentifier) {
+        for (id, workerOwner) in owners where workerOwner == owner {
+            owners[id] = nil
+            guard let worker = workers.removeValue(forKey: id) else { continue }
+            worker.onDone = nil
+            worker.cancel()
+        }
         notifyIfIdle()
     }
 
     internal func cancelAll() {
         let pending = workers
         workers.removeAll()
+        owners.removeAll()
         for worker in pending.values {
             worker.onDone = nil
             worker.cancel()
@@ -89,6 +107,7 @@ internal final class URLAssetLoader {
 
     private func drop(id: ObjectIdentifier) {
         workers[id] = nil
+        owners[id] = nil
         notifyIfIdle()
     }
 

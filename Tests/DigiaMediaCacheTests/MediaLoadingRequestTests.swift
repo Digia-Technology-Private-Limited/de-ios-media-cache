@@ -234,6 +234,36 @@ struct MediaLoadingRequestTests {
         #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 
+    // Fails if `cancel(owner:)` in URLAssetLoader drops the `workerOwner == owner` filter: two players
+    // showing one URL share its loader, and letting go of one item must not stop the other.
+    @Test("cancelling one item's requests leaves another item of the same URL loading")
+    func loaderCancelsOneOwner() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        await fake.setBehavior(url: url, body: patternBody(count: 256), totalLength: 256)
+        await fake.setDelay(60_000_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let queue = DispatchQueue(label: "digia.media.loader.test.\(UUID().uuidString)")
+        let loader = URLAssetLoader(url: url, store: store, queue: queue)
+        let droppedItem = NSObject()
+        let keptItem = NSObject()
+        let dropped = FakeLoadingRequest(offset: 0, length: 64)
+        let kept = FakeLoadingRequest(offset: 128, length: 64)
+        let task = loader.add(dropped, owner: ObjectIdentifier(droppedItem))
+        loader.add(kept, owner: ObjectIdentifier(keptItem))
+        #expect(await waitUntil { await fake.callCount() == 2 })
+
+        loader.cancel(owner: ObjectIdentifier(droppedItem))
+        await task.value
+
+        #expect((dropped.terminalError as? URLError)?.code == .cancelled)
+        #expect(!kept.isFinished, "the other item's request is still served")
+        #expect(!loader.isIdle)
+        loader.cancelAll()
+    }
+
     // Fails if a request that continues a cancelled one fetches its bytes again: the
     // `candidate.cursor == offset` lookup in MediaRangeCacheStore.fetchRemote, or the orphan
     // grace in `leave` (cancelling the fetch at once) (R8-05).

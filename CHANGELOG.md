@@ -10,6 +10,7 @@
 - `MediaResourceLoader` is `Sendable`.
 - A loading request that starts at the next byte of a running fetch continues that fetch instead of fetching the bytes again. AVPlayer cancels its first to-end request part way through a first view and asks again from the byte it stopped at; that used to download the rest of the file twice. A cancelled request no longer cancels its fetch at once: the fetch keeps running for the requests still on it, and with none left it is cancelled after 2 s (or stops earlier at bytes already stored). The 2 s starts whenever the last reader leaves, whether it was cancelled or finished its window, so a fetch never runs on for nobody beyond that: an orphan costs at most 2 s more download, or less if its window ends sooner.
 - Fetches and readers are keyed by a counter instead of object addresses, so a cancellation queued for a finished fetch can't hit a newer one.
+- `MediaResourceLoader.cancelLoading(for:)` stops serving one player item. AVFoundation sends no `didCancel` for the requests of an item a player lets go, so before this the cache kept downloading such an item's file to its end. A player calls it when it drops or replaces an item; other items of the same URL keep loading. Additive: nothing changes until it is called.
 
 ## 1.0.0
 
