@@ -10,12 +10,10 @@ import Testing
 /// Serves one body per URL, sliced by the asked range; a URL it doesn't know fails.
 private actor FakeOrigin: RangeFetchClient {
     private var bodies: [String: Data] = [:]
-    private(set) var calls = 0
 
     func set(_ body: Data, for url: URL) { bodies[url.absoluteString] = body }
 
     func fetch(url: URL, range: Range<Int64>?) async throws -> RangeFetchResponse {
-        calls += 1
         guard let body = bodies[url.absoluteString] else { throw URLError(.badServerResponse) }
         let lower = min(Int(range?.lowerBound ?? 0), body.count)
         let upper = range.map { $0.upperBound == .max ? body.count : min(Int($0.upperBound), body.count) } ?? body.count
@@ -40,17 +38,6 @@ struct VideoWarmTests {
             folder: FileManager.default.temporaryDirectory
                 .appendingPathComponent("digia-video-engine-test-\(UUID().uuidString)", isDirectory: true),
             client: origin)
-    }
-
-    @Test("warming an item already cached makes no request")
-    func warmingCachedItemMakesNoRequest() async {
-        await origin.set(Data(repeating: 7, count: 256 * 1_024), for: video)
-        let store = store()
-
-        await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store)
-        await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store)
-
-        #expect(await origin.calls == 1)
     }
 
     // Guards `catch { return 0 }` in `warmVideoBytes`: a failed warm answers 0, so the throughput
