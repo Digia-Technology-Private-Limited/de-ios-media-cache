@@ -1,0 +1,178 @@
+import AVFoundation
+import Foundation
+import Testing
+
+@testable import DigiaVideoEngine
+
+// How the viewer's window reaches the pool and the caches (T8): the driver keeps the players
+// either side until the new page's first frame, neighbours wait paused and muted at their
+// playhead, and the bytes two pages away are warmed through the host's warm. The rail's handover
+// is tested in the core. Real `VideoPlayerPool`s on bare players; only the warm is
+// recorded.
+
+private final class WarmLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [String] = []
+    var all: [String] { lock.withLock { calls } }
+    func add(_ call: String) { lock.withLock { calls.append(call) } }
+}
+
+@MainActor
+@Suite("Story plan driver", .tags(.inline, .media, .unit))
+struct StoryPlanDriverTests {
+    /// Five video stories. The players play the Test Kit's movie from disk, so an item never fails
+    /// (a failed item is replaced on its next borrow, which would hide a reload).
+    private let stories: [String] = {
+        let movie = EngineTestkit.workspaceURL()?.appendingPathComponent("testkit/mock-server/assets/movie.mp4")
+        return (0..<5).map { _ in movie?.absoluteString ?? "" }
+    }()
+    private let remote = (0..<5).map { "https://plan.test/\($0).mp4" }
+
+    private func pool(size: Int) -> VideoPlayerPool {
+        VideoPlayerPool(maxPlayers: size, makeItem: { AVPlayerItem(url: $0) })
+    }
+
+    private func key(_ index: Int) -> String { "c-story-\(index)" }
+
+    private func update(
+        _ driver: StoryPlanDriver, at index: Int, firstFrameShown: Bool, slow: Bool = false,
+        stories: [String]? = nil
+    ) {
+        let stories = stories ?? self.stories
+        driver.update(
+            actions: StoryDownloadPlan.plan(
+                stories: stories.map { _ in .init(isVideo: true) }, currentIndex: index,
+                firstFrameShown: firstFrameShown, slowNetwork: slow),
+            urlOf: { stories[$0] },
+            isVideoOf: { _ in true },
+            keyOf: { key($0) },
+            keepPlayersFor: [index - 1, index + 1]
+        )
+    }
+
+    // Guards `if keep.contains(index)` in `StoryPlanDriver.updatePlayers`.
+    @Test("until the new page's first frame the players either side stay, those further away go")
+    func neighboursStayUntilTheFirstFrame() throws {
+        let pool = pool(size: 4)
+        let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+        update(driver, at: 1, firstFrameShown: true)
+        #expect(driver.heldIndices == [0, 1, 2])
+        let left = try #require(driver.heldPlayer(for: 1))
+
+        // Swiped on to 2; its first frame has not shown yet.
+        update(driver, at: 2, firstFrameShown: false)
+
+        #expect(driver.heldIndices == [1, 2], "page 1 (just left) stays, page 0 (two away) goes")
+        #expect(pool.heldKeys == [key(1), key(2)])
+        #expect(driver.heldPlayer(for: 1) === left)
+        driver.cancelAll()
+        #expect(pool.heldKeys.isEmpty)
+    }
+
+    // Guards `prepareNeighbour` (pause and mute, no seek) for a kept and a ranked-down page.
+    @Test("the page left waits paused and muted at its playhead, so swiping back resumes it (N9)")
+    func pageLeftWaitsAtItsPlayhead() throws {
+        let pool = pool(size: 4)
+        let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+        update(driver, at: 1, firstFrameShown: true)
+        let left = try #require(driver.heldPlayer(for: 1))
+        let item = left.currentItem
+        left.isMuted = false
+        left.play()
+
+        update(driver, at: 2, firstFrameShown: false)
+        #expect(left.rate == 0, "the page left does not play on behind the new one")
+        #expect(left.isMuted)
+        update(driver, at: 2, firstFrameShown: true)
+
+        // Swiping back borrows page 1's key: the same player, with the same item.
+        let back = pool.borrow(key: key(1), url: URL(string: stories[1])!, priority: .viewerPage)
+        #expect(back === left)
+        #expect(back?.currentItem === item)
+        #expect(pool.priority(of: key(1)) == .viewerPage)
+        driver.cancelAll()
+    }
+
+    // Guards the `.firstBytes` arm of `StoryPlanDriver.updateBytes`.
+    @Test("the first bytes two pages ahead and behind are warmed through the host's warm")
+    func firstBytesAreWarmed() async {
+        let log = WarmLog()
+        let driver = StoryPlanDriver(pool: pool(size: 4), warm: { url, kind, bytes in
+            log.add("\(url) \(kind) \(bytes.map(String.init) ?? "-")")
+            return bytes ?? 0
+        })
+        update(driver, at: 2, firstFrameShown: true, stories: remote)
+        _ = await waitUntilEngine(timeout: 2) { log.all.count >= 2 }
+
+        #expect(Set(log.all) == [
+            "https://plan.test/4.mp4 video \(storyFirstBytes)",
+            "https://plan.test/0.mp4 video \(storyFirstBytes)",
+        ])
+        driver.cancelAll()
+    }
+
+    /// Answers after `seconds` whatever the task's state: a warm that does not notice a cancel.
+    private static func laterNoMatterWhat(_ seconds: Double, _ value: Int) async -> Int {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { continuation.resume(returning: value) }
+        }
+    }
+
+    /// A throughput seeded with one 512 KiB sample that took `seededElapsed` seconds (10 reads as
+    /// slow, 0.5 as fast), fed by a driver whose warms answer `delivered` (nil: all that was asked)
+    /// after 0.1 s. Every warm the driver reports is taken as lasting `reportedElapsed` seconds, so
+    /// the verdict never depends on the real clock; `act` gets a log with one entry per report to
+    /// wait on.
+    private func verdict(
+        seededElapsed: TimeInterval, reportedElapsed: TimeInterval = 0.5, delivered: Int?,
+        then act: (StoryPlanDriver, WarmLog) async -> Void
+    ) async -> SlowNetworkThroughput {
+        let throughput = SlowNetworkThroughput()
+        throughput.note(bytes: storyFirstBytes, elapsed: seededElapsed)
+        let reports = WarmLog()
+        let driver = StoryPlanDriver(
+            pool: pool(size: 4),
+            warm: { _, _, bytes in await Self.laterNoMatterWhat(0.1, delivered ?? bytes ?? 0) },
+            onWarm: { bytes, _ in
+                throughput.note(bytes: bytes, elapsed: reportedElapsed)
+                reports.add("\(bytes)")
+            })
+        update(driver, at: 2, firstFrameShown: true, stories: remote)
+        await act(driver, reports)
+        driver.cancelAll()
+        return throughput
+    }
+
+    private func isSlow(_ throughput: SlowNetworkThroughput) -> Bool {
+        slowNetworkFor(isExpensive: false, isConstrained: false, measuredKbps: throughput.lastKbps)
+    }
+
+    // Guards `guard !Task.isCancelled` ahead of `onWarm` in `StoryPlanDriver.updateBytes` (V8-01):
+    // a warm the plan moved on from, though it ended with bytes in hand, measured nothing.
+    @Test("a warm cancelled when the plan moves on leaves a slow verdict slow")
+    func cancelledWarmDoesNotVote() async {
+        let throughput = await verdict(seededElapsed: 10, delivered: nil) { driver, _ in
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            driver.cancelAll()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+
+        #expect(isSlow(throughput), "the cancelled warm's sample would read as a fast link")
+    }
+
+    // Guards the 0-byte discard in `SlowNetworkThroughput.note`, which `updateBytes` feeds: a warm
+    // that failed delivers 0 bytes and votes nothing (counted, it would read 0 kbps and flip a fast
+    // verdict to slow), while one that completed does (the control: the vote is wired).
+    @Test("a failed warm votes nothing, a completed one does")
+    func onlyACompletedWarmVotes() async {
+        let failed = await verdict(seededElapsed: 0.5, delivered: 0) { _, reports in
+            _ = await waitUntilEngine(timeout: 5) { !reports.all.isEmpty }
+        }
+        #expect(!isSlow(failed), "a warm that delivered nothing left the verdict as it was")
+
+        let completed = await verdict(seededElapsed: 0.5, reportedElapsed: 10, delivered: nil) { _, reports in
+            _ = await waitUntilEngine(timeout: 5) { !reports.all.isEmpty }
+        }
+        #expect(isSlow(completed), "a completed 512 KiB warm taking 10 s is a slow link")
+    }
+}
