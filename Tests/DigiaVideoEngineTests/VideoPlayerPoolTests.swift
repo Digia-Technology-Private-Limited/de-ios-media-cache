@@ -131,6 +131,23 @@ extension EngineTests {
             #expect(pool.heldKeys == ["page", "next", "busy"])
         }
 
+        // Guards `!holds.contains(.viewerPage)` in `decoderBusyVictim`: no borrower, a neighbour page
+        // included, takes the visible story page's player; it takes the Stage-2 holder instead.
+        @Test("a neighbour page never takes the visible page's player")
+        func neighbourNeverTakesVisiblePage() throws {
+            let pool = pool(size: 4)
+            _ = pool.borrow(key: "page", url: url("p"), priority: .viewerPage)
+            _ = pool.borrow(key: "rail", url: url("r"), priority: .onScreen)
+            _ = pool.borrow(key: "next", url: url("n"), priority: .viewerNext)
+            var evicted: [String] = []
+            for key in ["page", "rail"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+
+            _ = try #require(pool.replaceForDecoderBusy(key: "next", priority: .viewerNext))
+
+            #expect(evicted == ["rail"])
+            #expect(pool.heldKeys.contains("page"))
+        }
+
         // Guards `replace &&` in `replaceForDecoderBusy`: the prop off takes nobody, but still reports.
         @Test("replace false takes nobody's player")
         func replaceOffTakesNobody() {

@@ -504,10 +504,10 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     /// The holder a decoder-busy `key` takes: paused before playing, least recently borrowed
-    /// within each; never `key`, and no holder with a Stage-1 hold for a Stage-2 borrower.
+    /// within each; never `key`, never a holder with a visible story page's hold (`viewerPage`), and no holder with any Stage-1 hold for a Stage-2 borrower.
     @MainActor
     private func decoderBusyVictim(for key: String, stage1: Bool) -> String? {
-        holders.filter { $0.key != key && (stage1 || $0.value.holds.allSatisfy { !$0.isStage1 }) }
+        holders.filter { $0.key != key && !$0.value.holds.contains(.viewerPage) && (stage1 || $0.value.holds.allSatisfy { !$0.isStage1 }) }
             .min { ($0.value.player.avPlayer.rate == 0 ? 0 : 1, $0.value.seq) < ($1.value.player.avPlayer.rate == 0 ? 0 : 1, $1.value.seq) }?
             .key
     }
