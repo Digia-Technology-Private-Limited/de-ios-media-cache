@@ -176,5 +176,40 @@ extension EngineTests {
             }
             #expect(isSlow(completed), "a completed 512 KiB warm taking 10 s is a slow link")
         }
+
+        // Guards the `pool.borrow(key: key, url: url, priority: .onScreen)` hold in `storyRailHandover`.
+        // Without it the card's player goes back to the free list in the gap, and the next borrow
+        // under another key takes it and loads another video into it.
+        @Test("tapping a playing card hands its player to the viewer, never freed or reused in between")
+        func handoverKeepsTheCardsPlayer() throws {
+            let pool = pool(size: 1)
+            let card = URL(string: remote[0])!
+            let tile = try #require(pool.borrow(key: key(0), url: card, priority: .onScreen))
+            let item = tile.avPlayer.currentItem
+
+            let handover = storyRailHandover(url: card, playing: true, key: key(0), pool: pool)
+            // The card lets go as the viewer covers it, and something else asks for a player
+            // before the page borrows.
+            pool.giveBack(key: key(0), player: tile, priority: .onScreen)
+            _ = pool.borrow(key: key(1), url: URL(string: remote[1])!, priority: .viewerNext)
+            let page = pool.borrow(key: key(0), url: card, priority: .viewerPage)
+            handover?.release()
+
+            #expect(handover != nil)
+            #expect(page === tile, "the viewer's page plays the card's own player")
+            #expect(page?.avPlayer.currentItem === item, "with the same item: nothing reloads, no black frame")
+        }
+
+        // Guards the `playing` check in `storyRailHandover`.
+        @Test("a tap on a card that is not playing opens the viewer with nothing handed over")
+        func stillCardHandsNothingOver() throws {
+            let pool = pool(size: 2)
+            _ = try #require(pool.borrow(key: key(0), url: URL(string: remote[0])!, priority: .onScreen))
+
+            #expect(storyRailHandover(url: URL(string: remote[0])!, playing: false, key: key(0), pool: pool) == nil)
+            #expect(
+                storyRailHandover(url: URL(string: remote[1])!, playing: true, key: key(1), pool: pool) == nil,
+                "no player to hand over")
+        }
     }
 }
