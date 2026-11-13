@@ -207,11 +207,21 @@ public final class DigiaVideoPlayer {
         layers.append(WeakLayer(layer: layer, observation: layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
             onMain { [weak self] in
-                self?.sendLayerFirstFrame()
+                self?.layerBecameReady()
             }
         }))
-        if layer.isReadyForDisplay { sendLayerFirstFrame() }
+        layerBecameReady()
         return layer
+    }
+
+    /// A readiness change can hop to main after a re-point: it counts only if a layer is still
+    /// ready, for the item attached now.
+    private func layerBecameReady() {
+        guard let item = attachedItem, layers.contains(where: { entry in
+            guard let layer = entry.layer else { return false }
+            return layer.isReadyForDisplay && layer.player?.currentItem === item
+        }) else { return }
+        sendLayerFirstFrame()
     }
 
     /// `.pixelBuffers`: the last frame copied, or nil before the first. Any thread.
@@ -272,6 +282,12 @@ public final class DigiaVideoPlayer {
         attachedItem = item
         if output == .pixelBuffers { attachOutput(to: item) }
         observe(item)
+        // A layer stays ready with the old item's frame: re-attaching the player starts its
+        // readiness over, so the new item gets its own first frame (the core did this per item).
+        for layer in layers.compactMap(\.layer) {
+            layer.player = nil
+            layer.player = avPlayer
+        }
         reopened = true
         notify { $0.videoPlayer(self, didResetTo: (item.asset as? AVURLAsset)?.url) }
         displayLink?.isPaused = false
