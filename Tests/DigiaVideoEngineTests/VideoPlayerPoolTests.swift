@@ -173,12 +173,12 @@ struct VideoPlayerPoolTests {
     func giveBackPauses() throws {
         let pool = pool(size: 2)
         let player = try #require(pool.borrow(key: "k", url: url("a"), priority: .onScreen))
-        player.play()
-        #expect(player.rate > 0)
+        player.avPlayer.play()
+        #expect(player.avPlayer.rate > 0)
 
         pool.giveBack(key: "k", player: player, priority: .onScreen)
 
-        #expect(player.rate == 0)
+        #expect(player.avPlayer.rate == 0)
         #expect(pool.heldKeys.isEmpty)
     }
 
@@ -194,19 +194,19 @@ struct VideoPlayerPoolTests {
         let extra2 = try #require(pool.borrow(key: "c", url: url("c"), priority: .onScreen))
 
         pool.giveBack(key: "b", player: extra1, priority: .onScreen)
-        #expect(extra1.currentItem != nil, "parked, not destroyed")
+        #expect(extra1.avPlayer.currentItem != nil, "parked, not destroyed")
         time.advance(to: 5)
         pool.giveBack(key: "c", player: extra2, priority: .onScreen)
         time.advance(to: 7.9)
         #expect(pool.livePlayerCount == 3, "nothing is 8 s old yet")
 
         time.advance(to: 8)
-        #expect(extra1.currentItem == nil, "the first extra is destroyed at 8 s")
-        #expect(extra2.currentItem != nil, "the younger one waits")
+        #expect(extra1.avPlayer.currentItem == nil, "the first extra is destroyed at 8 s")
+        #expect(extra2.avPlayer.currentItem != nil, "the younger one waits")
         #expect(pool.livePlayerCount == 2)
 
         time.advance(to: 13)
-        #expect(extra2.currentItem == nil)
+        #expect(extra2.avPlayer.currentItem == nil)
         #expect(pool.livePlayerCount == 1, "back to the pool's size")
     }
 
@@ -226,7 +226,7 @@ struct VideoPlayerPoolTests {
 
         #expect(reused === extra)
         #expect(pool.livePlayerCount == 2)
-        #expect(reused.currentItem != nil)
+        #expect(reused.avPlayer.currentItem != nil)
     }
 
     // Guards `onMemoryPressure` (OD-24): idle players (free and parked) are destroyed, and so are the
@@ -250,8 +250,8 @@ struct VideoPlayerPoolTests {
 
         #expect(pool.heldKeys == ["page", "next", "shared"])
         #expect(told == ["prev"])
-        #expect(prev.currentItem == nil)
-        #expect(idleA.currentItem == nil && idleB.currentItem == nil)
+        #expect(prev.avPlayer.currentItem == nil)
+        #expect(idleA.avPlayer.currentItem == nil && idleB.avPlayer.currentItem == nil)
         #expect(pool.livePlayerCount == 3)
     }
 
@@ -263,7 +263,7 @@ struct VideoPlayerPoolTests {
     private func playheadPool(size: Int, ceiling: Int) -> VideoPlayerPool {
         VideoPlayerPool(
             maxPlayers: size, ceiling: ceiling, clock: { 0 }, schedule: { _, _ in }, post: { _ in },
-            makeItem: { AVPlayerItem(url: $0) }, makePlayer: { PlayheadPlayer(playerItem: $0) })
+            makeItem: { AVPlayerItem(url: $0) }, makePlayer: { DigiaVideoPlayer(player: PlayheadPlayer(playerItem: $0)) })
     }
 
     // Guards `waits` in `borrow` (R3-01, OD-22): a story page whose previous-page hold memory
@@ -398,7 +398,7 @@ struct VideoPoolCasesTests {
             makePlayer: { item in
                 let player = AVPlayer(playerItem: item)
                 playerIds[ObjectIdentifier(player)] = "p\(playerIds.count + 1)"
-                return player
+                return DigiaVideoPlayer(player: player)
             })
 
         for (index, step) in (entry["steps"] as? [[String: Any]] ?? []).enumerated() {
@@ -420,7 +420,7 @@ struct VideoPoolCasesTests {
                     #expect((player == nil ? "refused" : "granted") == result, "\(at)")
                 }
                 if let id = expect["player"] as? String {
-                    #expect(player.flatMap { playerIds[ObjectIdentifier($0)] } == id, "\(at)")
+                    #expect(player.flatMap { playerIds[ObjectIdentifier($0.avPlayer)] } == id, "\(at)")
                 }
             case "giveBack":
                 let player = try #require(pool.heldPlayer(for: key), "\(at)")

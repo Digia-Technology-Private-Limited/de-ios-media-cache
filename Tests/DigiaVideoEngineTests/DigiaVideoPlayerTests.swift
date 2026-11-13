@@ -1,0 +1,156 @@
+import AVFoundation
+import CoreVideo
+import Foundation
+import Testing
+
+import DigiaMediaCache
+@testable import DigiaVideoEngine
+
+@Suite("Video failure rules", .tags(.media, .unit))
+struct VideoFailureTests {
+    // Guards the underlying-error walk in `videoCacheHTTPStatus(in:)`: the range cache's 404 reaches
+    // the item two levels down, re-wrapped as an OSStatus.
+    @Test("a 404 from the range cache, wrapped twice, is an HTTP failure")
+    func wrappedCacheStatus() {
+        let cache = NSError(domain: MediaResourceLoader.httpStatusErrorDomain, code: 404)
+        let status = NSError(domain: NSOSStatusErrorDomain, code: -12848, userInfo: [NSUnderlyingErrorKey: cache])
+        let item = NSError(domain: AVFoundationErrorDomain, code: AVError.Code.unknown.rawValue, userInfo: [NSUnderlyingErrorKey: status])
+
+        #expect(videoFailure(error: item, errorLogStatus: nil) == .http(404))
+    }
+
+    // Guards the AVError decode list.
+    @Test("bytes that do not parse are a decode failure; a server fault is not")
+    func decodeList() {
+        #expect(videoFailure(error: AVError(.fileFailedToParse), errorLogStatus: nil) == .decode)
+        #expect(videoFailure(error: AVError(.failedToLoadMediaData), errorLogStatus: nil) == .network)
+    }
+
+    // Guards the 4xx range on the error-log status: a stream's 5xx stays unreported.
+    @Test("a 5xx in the error log is a network failure, a 4xx is HTTP")
+    func errorLogRange() {
+        #expect(videoFailure(error: nil, errorLogStatus: 503) == .network)
+        #expect(videoFailure(error: nil, errorLogStatus: 410) == .http(410))
+    }
+}
+
+@Suite("DigiaVideoPlayer", .tags(.media, .unit))
+@MainActor
+struct DigiaVideoPlayerTests {
+    private final class Recorder: DigiaVideoPlayerDelegate {
+        var firstFrames: [Int] = []
+        var playing: [Bool] = []
+        var failures: [VideoFailure] = []
+        var resets: [URL?] = []
+
+        func videoPlayer(_ player: DigiaVideoPlayer, firstFrameWidth width: Double, height: Double, rotation: Int, durationMs: Int64?) {
+            firstFrames.append(rotation)
+        }
+        func videoPlayer(_ player: DigiaVideoPlayer, isPlaying: Bool) { playing.append(isPlaying) }
+        func videoPlayer(_ player: DigiaVideoPlayer, didFail failure: VideoFailure, error: Error?) { failures.append(failure) }
+        func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?) { resets.append(url) }
+    }
+
+    /// Answers no request, so an item reading through it never loads: its rotation stays unknown
+    /// until the test sets it.
+    private final class SilentLoader: NSObject, AVAssetResourceLoaderDelegate {
+        func resourceLoader(_ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+            true
+        }
+    }
+
+    private final class StatusItem: AVPlayerItem {
+        var fixedStatus: AVPlayerItem.Status = .unknown
+        override var status: AVPlayerItem.Status { fixedStatus }
+    }
+
+    private let loader = SilentLoader()
+
+    private func item(_ name: String, status: AVPlayerItem.Status = .readyToPlay) -> StatusItem {
+        let asset = AVURLAsset(url: URL(string: "digia-silent://test/\(name).mp4")!)
+        asset.resourceLoader.setDelegate(loader, queue: .main)
+        let item = StatusItem(asset: asset)
+        item.fixedStatus = status
+        return item
+    }
+
+    private func buffer() throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer)
+        return try #require(buffer)
+    }
+
+    /// The item's status KVO arrives on the next main turn.
+    private func settle() async {
+        _ = await waitUntilEngine(timeout: 0.1) { false }
+    }
+
+    // Guards `isCurrent(item)` in `statusChanged`: the old item's failure, arriving after the
+    // re-point, is not the new item's.
+    @Test("a re-point drops the old item's late failure")
+    func repointDropsLateEvent() async {
+        let player = DigiaVideoPlayer()
+        let recorder = Recorder()
+        player.delegate = recorder
+        let old = item("old", status: .failed)
+        player.replace(item: old)
+        await settle()
+        recorder.failures = []
+
+        player.replace(item: item("new", status: .unknown))
+        player.statusChanged(old)
+
+        #expect(recorder.failures.isEmpty)
+        #expect(recorder.resets.count == 2)
+        player.release()
+    }
+
+    // Guards `reportedPlaying = false` in `resetState` (R3-04): the new item's first `playing`
+    // goes out even though the old item last reported playing.
+    @Test("a re-point resets the reported playing state")
+    func repointResetsPlaying() {
+        let player = DigiaVideoPlayer()
+        let recorder = Recorder()
+        player.delegate = recorder
+        player.replace(item: item("a", status: .unknown))
+        player.reportPlaying(true)
+
+        player.replace(item: item("b", status: .unknown))
+        player.reportPlaying(true)
+
+        #expect(recorder.playing == [true, true])
+        player.release()
+    }
+
+    // Guards `ready`, `bufferSeen` and `rotationKnown` in `sendBufferFirstFrame`, and
+    // `firstFrameSent` being armed again by a reset.
+    @Test("the pixel-buffer first frame waits for the ready item, a buffer and the rotation, once per item")
+    func pixelBufferFirstFrame() async throws {
+        let player = DigiaVideoPlayer()
+        player.output = .pixelBuffers
+        let recorder = Recorder()
+        player.delegate = recorder
+
+        player.replace(item: item("a", status: .unknown))
+        await settle()
+        player.frameArrived(try buffer())
+        player.setRotation(90)
+        #expect(recorder.firstFrames.isEmpty, "not before the item is ready")
+
+        player.replace(item: item("b"))
+        await settle()
+        player.frameArrived(try buffer())
+        #expect(recorder.firstFrames.isEmpty, "not before the rotation is known")
+        player.setRotation(90)
+        #expect(recorder.firstFrames == [90])
+
+        player.replace(item: item("c"))
+        await settle()
+        player.setRotation(0)
+        #expect(recorder.firstFrames == [90], "not before a buffer")
+        player.frameArrived(try buffer())
+        player.frameArrived(try buffer())
+        #expect(recorder.firstFrames == [90, 0], "once per item, again after the reset")
+        player.release()
+    }
+}

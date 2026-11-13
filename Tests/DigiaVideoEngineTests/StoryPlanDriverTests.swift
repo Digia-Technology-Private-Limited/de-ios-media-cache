@@ -76,19 +76,19 @@ struct StoryPlanDriverTests {
         let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
         update(driver, at: 1, firstFrameShown: true)
         let left = try #require(driver.heldPlayer(for: 1))
-        let item = left.currentItem
-        left.isMuted = false
-        left.play()
+        let item = left.avPlayer.currentItem
+        left.avPlayer.isMuted = false
+        left.avPlayer.play()
 
         update(driver, at: 2, firstFrameShown: false)
-        #expect(left.rate == 0, "the page left does not play on behind the new one")
-        #expect(left.isMuted)
+        #expect(left.avPlayer.rate == 0, "the page left does not play on behind the new one")
+        #expect(left.avPlayer.isMuted)
         update(driver, at: 2, firstFrameShown: true)
 
         // Swiping back borrows page 1's key: the same player, with the same item.
         let back = pool.borrow(key: key(1), url: URL(string: stories[1])!, priority: .viewerPage)
         #expect(back === left)
-        #expect(back?.currentItem === item)
+        #expect(back?.avPlayer.currentItem === item)
         #expect(pool.priority(of: key(1)) == .viewerPage)
         driver.cancelAll()
     }

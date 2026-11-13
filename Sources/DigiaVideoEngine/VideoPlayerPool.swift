@@ -109,7 +109,7 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 public final class VideoPlayerPool: @unchecked Sendable {
     private struct Holder {
         var url: URL
-        let player: AVPlayer
+        let player: DigiaVideoPlayer
         var seq: UInt64
         /// One rank per current hold.
         var holds: [PoolPriority]
@@ -132,7 +132,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     private struct FreePlayer {
-        let player: AVPlayer
+        let player: DigiaVideoPlayer
         let key: String
         let url: URL
         /// It was at its end when given back: a revisit restarts.
@@ -165,7 +165,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
     private var trimScheduled = false
     private let makeItem: @MainActor (URL) -> AVPlayerItem
     private let releaseItem: @MainActor (AVPlayerItem) -> Void
-    private let makePlayer: @MainActor (AVPlayerItem) -> AVPlayer
+    /// Builds the engine player around one native player; they live and die together (D2).
+    private let makePlayer: @MainActor (AVPlayerItem) -> DigiaVideoPlayer
     /// The engine's debug lines; the host SDK routes them to its own logger.
     private let log: @MainActor (String) -> Void
     private var holders: [String: Holder] = [:]
@@ -197,7 +198,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             // An item that reads through the range cache stops its requests there.
             ((item.asset as? AVURLAsset)?.resourceLoader.delegate as? MediaResourceLoader)?.cancelLoading(for: item)
         },
-        makePlayer: @escaping @MainActor (AVPlayerItem) -> AVPlayer = { AVPlayer(playerItem: $0) },
+        makePlayer: @escaping @MainActor (AVPlayerItem) -> DigiaVideoPlayer = { DigiaVideoPlayer(player: AVPlayer(playerItem: $0)) },
         log: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.maxPlayers = max(1, maxPlayers)
@@ -215,7 +216,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// One hold on the player for `key`, or nil when refused (Stage 2 at the ceiling, which is
     /// reported through `onCeilingRefused`). The caller shows its still on nil, and `wait`s.
     @MainActor
-    public func borrow(key: String, url: URL, priority: PoolPriority) -> AVPlayer? {
+    public func borrow(key: String, url: URL, priority: PoolPriority) -> DigiaVideoPlayer? {
         seq &+= 1
         if var existing = holders[key] {
             let repointed = existing.url != url
@@ -223,7 +224,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             if repointed || Self.hasFailed(existing.player) {
                 existing.url = url
                 existing.resumeMs = nil
-                replaceItem(of: existing.player, with: makeItem(url))
+                replaceItem(of: existing.player.avPlayer, with: makeItem(url))
             }
             if repointed {
                 // The other holders' URL is gone: their holds end and they are told (R2-06c).
@@ -263,13 +264,13 @@ public final class VideoPlayerPool: @unchecked Sendable {
         if let match {
             let reused = free.remove(at: match)
             var resumeMs: Int64?
-            if reused.url != url || reused.player.currentItem == nil || Self.hasFailed(reused.player) {
-                replaceItem(of: reused.player, with: makeItem(url))
+            if reused.url != url || reused.player.avPlayer.currentItem == nil || Self.hasFailed(reused.player) {
+                replaceItem(of: reused.player.avPlayer, with: makeItem(url))
                 // Its idle item was let go: the new one resumes where the old one was.
                 if reused.url == url, reused.key == key, !reused.finished { resumeMs = reused.resumeMs }
             } else if reused.key != key || reused.finished {
                 // Same file under another key (two rail cards), or a finished showing: restart.
-                reused.player.seek(to: .zero)
+                reused.player.avPlayer.seek(to: .zero)
             }
             // Otherwise the same key and URL: it resumes where it was (N2).
             holders[key] = Holder(url: url, player: reused.player, seq: seq, holds: [priority], resumeMs: evictedMs ?? resumeMs)
@@ -285,7 +286,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// rank becomes the highest of the holds left. The last hold pauses the player and keeps it,
     /// or destroys it while the pool is over its size.
     @MainActor
-    public func giveBack(key: String, player: AVPlayer, priority: PoolPriority) {
+    public func giveBack(key: String, player: DigiaVideoPlayer, priority: PoolPriority) {
         guard var holder = holders[key], holder.player === player,
               let index = holder.holds.firstIndex(of: priority) else { return }
         holder.holds.remove(at: index)
@@ -298,7 +299,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         let now = clock()
         let parked = holders.count + free.count >= maxPlayers
         free.append(FreePlayer(
-            player: player, key: key, url: holder.url, finished: Self.isFinished(player),
+            player: player, key: key, url: holder.url, finished: Self.isFinished(player.avPlayer),
             parkedAt: parked ? now : nil, freedAt: now))
         scheduleTrim(after: Self.parkSeconds)
         wakeWaiters()
@@ -307,7 +308,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// Where `key`'s player should start because its idle item was let go and a new one made, or
     /// because Stage 1 took the key's last player, in ms; nil otherwise. Taken once: the first surface to open the player resumes it.
     @MainActor
-    public func takeResumeMs(for key: String, player: AVPlayer) -> Int64? {
+    public func takeResumeMs(for key: String, player: DigiaVideoPlayer) -> Int64? {
         guard var holder = holders[key], holder.player === player, let resumeMs = holder.resumeMs else { return nil }
         holder.resumeMs = nil
         holders[key] = holder
@@ -318,7 +319,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// not kept idle. A stale call (evicted, re-pointed away, re-borrowed by another player) is a
     /// no-op.
     @MainActor
-    public func discard(key: String, player: AVPlayer) {
+    public func discard(key: String, player: DigiaVideoPlayer) {
         guard let holder = holders[key], holder.player === player else { return }
         holders[key] = nil
         destroy(player)
@@ -372,7 +373,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             destroy(free.remove(at: oldest).player)
         }
         for index in free.indices {
-            guard let item = free[index].player.currentItem else { continue }
+            guard let item = free[index].player.avPlayer.currentItem else { continue }
             let idle = now - free[index].freedAt
             guard idle >= Self.parkSeconds else {
                 nextIn = min(nextIn ?? .infinity, Self.parkSeconds - idle)
@@ -382,7 +383,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             if playhead.isNumeric, playhead.seconds > 0 {
                 free[index].resumeMs = Int64(playhead.seconds * 1_000)
             }
-            replaceItem(of: free[index].player, with: nil)
+            replaceItem(of: free[index].player.avPlayer, with: nil)
         }
         if let nextIn { scheduleTrim(after: nextIn) }
     }
@@ -434,7 +435,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     /// The player `key` holds, if any. The story rail hands it to the viewer.
-    @MainActor public func heldPlayer(for key: String) -> AVPlayer? { holders[key]?.player }
+    @MainActor public func heldPlayer(for key: String) -> DigiaVideoPlayer? { holders[key]?.player }
 
     // MARK: - Test seams
 
@@ -524,8 +525,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// borrow of the same URL (decision 2a). A finished showing keeps nothing: it restarts.
     @MainActor
     private func take(_ holder: Holder, of key: String) {
-        let playhead = holder.player.currentTime()
-        if !Self.isFinished(holder.player), playhead.isNumeric, playhead.seconds > 0 {
+        let playhead = holder.player.avPlayer.currentTime()
+        if !Self.isFinished(holder.player.avPlayer), playhead.isNumeric, playhead.seconds > 0 {
             seq &+= 1
             evictedResume[key] = (holder.url, Int64(playhead.seconds * 1_000), seq)
             if evictedResume.count > ceiling, let oldest = evictedResume.min(by: { $0.value.at < $1.value.at })?.key {
@@ -543,9 +544,10 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     @MainActor
-    private func destroy(_ player: AVPlayer) {
-        player.pause()
-        replaceItem(of: player, with: nil)
+    private func destroy(_ player: DigiaVideoPlayer) {
+        player.avPlayer.pause()
+        replaceItem(of: player.avPlayer, with: nil)
+        player.release()
     }
 
     /// Every item the pool drops or replaces is handed to `releaseItem` first: AVFoundation never
@@ -556,8 +558,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
         player.replaceCurrentItem(with: item)
     }
 
-    private static func hasFailed(_ player: AVPlayer) -> Bool {
-        player.currentItem?.status == .failed
+    @MainActor
+    private static func hasFailed(_ player: DigiaVideoPlayer) -> Bool {
+        player.avPlayer.currentItem?.status == .failed
     }
 
     /// Whether the player is at the end of its item (within `finishedWithin`).

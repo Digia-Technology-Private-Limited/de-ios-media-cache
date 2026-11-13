@@ -254,7 +254,7 @@ public let storyFirstBytes = 512 * 1_024
 public final class StoryPlanDriver {
     private struct Held {
         let key: String
-        let player: AVPlayer
+        let player: DigiaVideoPlayer
         let priority: PoolPriority
     }
 
@@ -300,7 +300,7 @@ public final class StoryPlanDriver {
     // MARK: Test seams
 
     var heldIndices: Set<Int> { Set(held.keys) }
-    func heldPlayer(for index: Int) -> AVPlayer? { held[index]?.player }
+    func heldPlayer(for index: Int) -> DigiaVideoPlayer? { held[index]?.player }
 
     // MARK: Private
 
@@ -344,9 +344,9 @@ public final class StoryPlanDriver {
 
     /// Paused and muted where it is: a fresh player waits at the start, the page just left keeps
     /// its playhead for a swipe back (N9).
-    private func prepareNeighbour(_ player: AVPlayer) {
+    private func prepareNeighbour(_ player: DigiaVideoPlayer) {
         player.pause()
-        player.isMuted = true
+        player.setMuted(true)
     }
 
     private func updateBytes(actions: [StoryDownloadPlan.Action], urlOf: (Int) -> String, isVideoOf: (Int) -> Bool) {
