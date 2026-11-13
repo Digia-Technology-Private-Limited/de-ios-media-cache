@@ -19,6 +19,20 @@ struct VideoFailureTests {
         #expect(videoFailure(error: item, errorLogStatus: nil) == .http(404))
     }
 
+    // Guards the CoreMedia -12938 line in `videoCacheHTTPStatus(in:)` (moved from the core's R7-03
+    // test). The error shapes are the ones a simulator run logged for a stream playlist answered 404
+    // and 500 (the error log was empty).
+    @Test("a stream playlist's 404 is an HTTP failure and its 5xx is not")
+    func streamNotFound() {
+        func itemError(_ urlCode: Int, _ coreMediaCode: Int) -> NSError {
+            NSError(domain: NSURLErrorDomain, code: urlCode, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: "CoreMediaErrorDomain", code: coreMediaCode),
+            ])
+        }
+        #expect(videoFailure(error: itemError(-1100, -12938), errorLogStatus: nil) == .http(404))
+        #expect(videoFailure(error: itemError(-1008, -16847), errorLogStatus: nil) == .network)
+    }
+
     // Guards the AVError decode list.
     @Test("bytes that do not parse are a decode failure; a server fault is not")
     func decodeList() {
