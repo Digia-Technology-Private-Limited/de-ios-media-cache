@@ -178,7 +178,8 @@ public final class DigiaVideoPlayer {
         }
     }
 
-    /// Clamped to 0...1. Unmutes: the story plan mutes the neighbours it keeps ready.
+    /// Clamped to 0...1. Clears an explicit mute, as on Android: the story plan mutes the
+    /// neighbours it keeps ready, and the Flutter channel unmutes them with a volume.
     public func setVolume(_ volume: Float) {
         avPlayer.isMuted = false
         avPlayer.volume = min(1, max(0, volume))
