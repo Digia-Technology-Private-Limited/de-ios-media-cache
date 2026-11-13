@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import UIKit
 
-import DigiaMediaCache
 
 // Ranking and sizes mirror Android's VideoPlayerPool (adapted there from Media3 1.9.0
 // `DefaultPreloadManager`, Apache-2.0, notice kept on Android): the same four ranks in the same

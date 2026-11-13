@@ -3,7 +3,6 @@ import CoreVideo
 import Foundation
 import Testing
 
-import DigiaMediaCache
 @testable import DigiaVideoEngine
 
 extension EngineTests {

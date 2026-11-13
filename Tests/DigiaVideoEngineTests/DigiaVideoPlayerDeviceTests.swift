@@ -4,7 +4,6 @@ import Foundation
 import Testing
 import UIKit
 
-import DigiaMediaCache
 @testable import DigiaVideoEngine
 
 // T9: the engine with real AVPlayers, real frames and the real range cache, on the simulator,

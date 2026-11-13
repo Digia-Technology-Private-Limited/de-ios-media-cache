@@ -2,23 +2,16 @@
 import PackageDescription
 
 let package = Package(
-    name: "DigiaMediaCache",
+    name: "DigiaVideoEngine",
     platforms: [.iOS(.v15)],
     products: [
-        .library(name: "DigiaMediaCache", targets: ["DigiaMediaCache"]),
         .library(name: "DigiaVideoEngine", targets: ["DigiaVideoEngine"]),
     ],
     targets: [
-        .target(name: "DigiaMediaCache", path: "Sources/DigiaMediaCache"),
-        .target(name: "DigiaVideoEngine", dependencies: ["DigiaMediaCache"], path: "Sources/DigiaVideoEngine"),
-        .testTarget(
-            name: "DigiaMediaCacheTests",
-            dependencies: ["DigiaMediaCache"],
-            path: "Tests/DigiaMediaCacheTests"
-        ),
+        .target(name: "DigiaVideoEngine", path: "Sources/DigiaVideoEngine"),
         .testTarget(
             name: "DigiaVideoEngineTests",
-            dependencies: ["DigiaVideoEngine", "DigiaMediaCache"],
+            dependencies: ["DigiaVideoEngine"],
             path: "Tests/DigiaVideoEngineTests",
             resources: [.copy("Resources/hls")]
         ),

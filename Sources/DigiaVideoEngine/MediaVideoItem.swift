@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 
-import DigiaMediaCache
 
 /// URLs a wrapper may fetch: non-blank, fully resolved (no `{{variable}}` template tokens left),
 /// parseable and with a scheme. Anything else is an unusable URL: the wrapper draws its still

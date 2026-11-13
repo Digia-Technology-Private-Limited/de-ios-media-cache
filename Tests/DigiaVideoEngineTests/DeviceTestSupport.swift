@@ -4,7 +4,6 @@ import Network
 import Testing
 import UIKit
 
-import DigiaMediaCache
 @testable import DigiaVideoEngine
 
 extension Tag {

@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 
-import DigiaMediaCache
 
 /// Why a video failed, as the engine sees it. It carries no health strings: each SDK maps it to
 /// its own (the core to `http_4xx` / `decode`, the Flutter plugin to its channel map).

@@ -1,6 +1,5 @@
 import Foundation
 
-import DigiaMediaCache
 
 /// What a warm fetches into its cache. The engine warms only `.video`; the host SDK warms images
 /// and Lottie files into its own caches.

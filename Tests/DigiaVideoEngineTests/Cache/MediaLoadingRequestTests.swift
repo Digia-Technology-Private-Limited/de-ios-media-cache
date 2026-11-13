@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 import Testing
-@testable import DigiaMediaCache
+@testable import DigiaVideoEngine
 
 // MARK: - Fake
 

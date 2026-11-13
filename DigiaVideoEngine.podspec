@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
   s.name             = 'DigiaVideoEngine'
   s.version          = '0.1.0'
-  s.summary          = 'Internal video player pool and story download plan for Digia Engage iOS.'
+  s.summary          = 'Internal video engine (range cache, player pool, story download plan) for Digia Engage iOS.'
   s.homepage         = 'https://github.com/Digia-Technology-Private-Limited/de-ios-media-cache'
   s.license          = { :type => 'MIT', :file => 'LICENSE' }
   s.authors          = { 'Digia Engineering' => 'engg@digia.tech' }
@@ -12,5 +12,4 @@ Pod::Spec.new do |s|
   s.ios.deployment_target = '15.0'
   s.swift_version    = '6.0'
   s.source_files     = 'Sources/DigiaVideoEngine/**/*.swift'
-  s.dependency 'DigiaMediaCache', '~> 1.0'
 end

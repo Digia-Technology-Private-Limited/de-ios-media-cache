@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- One product: the range cache (`MediaRangeCacheStore`, `MediaResourceLoader`, `RangeFetchClient` and the rest) moves into the `DigiaVideoEngine` module, which is now the only SwiftPM product and pod. `DigiaMediaCache` (product, target, podspec) is gone; neither was published. Swift type names are unchanged, so consumers only swap `import DigiaMediaCache` for `import DigiaVideoEngine`.
+
 - Builds on Xcode 26.6 / Swift 6.3: the resource-loader delegate methods are public.
 - The cache key drops signing and expiry query parameters, the same list as Android (S3 `X-Amz-*`, CloudFront `Signature`/`Expires`/`Key-Pair-Id`/`Policy`, Azure SAS `sig`/`se`/`st`/`sp`/`sv`, GCS `GoogleAccessId`, `token`), so two signatures of one file share an entry. Every other parameter keeps its original encoding.
 - When the origin reports a different total length for an entry, its stored bytes are dropped before new ones are written, so a replaced file is never stitched to the old one.
