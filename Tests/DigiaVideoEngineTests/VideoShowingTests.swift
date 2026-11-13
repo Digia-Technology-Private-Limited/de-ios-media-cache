@@ -140,9 +140,10 @@ extension EngineTests {
             #expect(back.avPlayer.currentTime().seconds >= 2.4, "kept playhead, not startMs 500")
             video.close()
 
-            // The same take for a story page: it ignores the kept playhead and starts at its own.
+            // The same take for a story page: it ignores the kept playhead and starts at its own. The taken page is
+            // a neighbour (viewerNext): the visible page is never taken (G-05), a neighbour may be.
             let page = showing(pool)
-            let pageSpec = VideoShowingSpec(url: movie, key: "p", priority: .viewerPage, startMs: 500)
+            let pageSpec = VideoShowingSpec(url: movie, key: "p", priority: .viewerNext, startMs: 500)
             page.show(pageSpec)
             let pagePlayer = try #require(page.player)
             #expect(await waitUntilEngine { pagePlayer.avPlayer.currentTime().seconds >= 2.5 })
