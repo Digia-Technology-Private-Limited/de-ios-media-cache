@@ -105,7 +105,7 @@ extension EngineTests {
             defer { pool.release() }
             let a = rig.movieURL("a.mp4")
             let b = rig.movieURL("b.mp4")
-            let player = try #require(pool.borrow(key: "k", url: a, priority: .onScreen))
+            let player = pool.borrow(key: "k", url: a, priority: .onScreen)
             let log = EventLog(player)
             player.seek(toMillis: 6_000)
             player.play()
@@ -114,7 +114,7 @@ extension EngineTests {
             let again = pool.borrow(key: "k", url: b, priority: .onScreen)
             #expect(again === player, "a re-point keeps the wrapper")
             let resetAt = try #require(log.events.lastIndex(of: .reset("b.mp4")))
-            again?.play()
+            again.play()
 
             #expect(await waitForPlayback { log.firstFrames.count == 2 })
             let afterReset = log.events[(resetAt + 1)...]
@@ -214,78 +214,48 @@ extension EngineTests {
             #expect(abs(player.positionMs - 3_000) < 300)
         }
 
-        // 5. Guards the ceiling check in `borrow` with real players: every holder up to the ceiling
-        // delivers frames at once, and the next Stage-2 borrow is refused and reported.
-        @Test("up to the ceiling every real player delivers frames; the next borrow is refused")
-        func ceilingWithRealPlayers() async throws {
+        // 5. Guards the removed ceiling in `borrow` with real players: four holders, above the pool size
+        // and the old ceiling of three, all get a player and deliver frames.
+        @Test("with no ceiling every real player above the pool size delivers frames")
+        func noCeilingWithRealPlayers() async throws {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
-            var refused = 0
-            let pool = rig.pool(maxPlayers: 2, ceiling: 3, onCeilingRefused: { refused += 1 })
+            let pool = rig.pool(maxPlayers: 2)
             defer { pool.release() }
             var logs: [EventLog] = []
-            for index in 0..<3 {
-                let player = try #require(pool.borrow(key: "k\(index)", url: rig.movieURL(), priority: .onScreen))
+            for index in 0..<4 {
+                let player = pool.borrow(key: "k\(index)", url: rig.movieURL(), priority: .onScreen)
                 logs.append(EventLog(player))
                 player.play()
             }
 
-            #expect(pool.borrow(key: "k3", url: rig.movieURL(), priority: .onScreen) == nil)
-            #expect(refused == 1)
             #expect(await waitForPlayback { logs.allSatisfy { !$0.firstFrames.isEmpty && $0.newFrames >= 5 } })
         }
 
-        // 6. Guards `wakeWaiters` with real players: a release wakes the first waiter, which then
-        // borrows and delivers frames.
-        @Test("a release wakes the first waiter, which delivers frames")
-        func waitAndWake() async throws {
-            let rig = try await DeviceRig.make()
-            defer { rig.end() }
-            let pool = rig.pool(maxPlayers: 1, ceiling: 1)
-            defer { pool.release() }
-            let first = rig.movieURL()
-            let holder = try #require(pool.borrow(key: "a", url: first, priority: .onScreen))
-            let waiting = rig.movieURL()
-            #expect(pool.borrow(key: "b", url: waiting, priority: .onScreen) == nil)
-            var woken = false
-            _ = pool.wait(key: "b", url: waiting, priority: .onScreen, wantsPlay: true) { woken = true }
-
-            pool.giveBack(key: "a", player: holder, priority: .onScreen)
-            #expect(!woken, "never inside the call that freed the slot")
-            #expect(await waitForPlayback { woken })
-
-            let player = try #require(pool.borrow(key: "b", url: waiting, priority: .onScreen))
-            let log = EventLog(player)
-            player.play()
-            #expect(await waitForPlayback { !log.firstFrames.isEmpty && log.newFrames >= 3 },
-                    "events \(log.events), frames \(log.newFrames)")
-        }
-
         // 7. Guards the playhead kept in `take` and handed back by `takeResumeMs` with a real
-        // player: Stage 1 takes the holder's player, and the holder resumes where it was.
-        @Test("a holder taken by Stage 1 resumes at its kept playhead")
-        func stageOneTakeAndResume() async throws {
+        // player: a decoder-busy replacement takes the holder's player, and the holder resumes where
+        // it was when it is shown again.
+        @Test("a holder taken by a decoder-busy replacement resumes at its kept playhead")
+        func replacementTakeAndResume() async throws {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
-            let pool = rig.pool(maxPlayers: 1, ceiling: 1)
+            let pool = rig.pool(maxPlayers: 1)
             defer { pool.release() }
             let url = rig.movieURL()
-            let holder = try #require(pool.borrow(key: "rail", url: url, priority: .onScreen))
+            let holder = pool.borrow(key: "rail", url: url, priority: .onScreen)
             holder.play()
             #expect(await waitForPlayback { holder.positionMs > 2_000 })
             var evicted = false
             let observer = pool.observeEviction(of: "rail") { evicted = true }
             defer { pool.removeEvictionObserver(observer, for: "rail") }
-            var woken = false
             let kept = holder.positionMs
 
-            let story = try #require(pool.borrow(key: "story", url: rig.movieURL(), priority: .viewerPage))
+            let story = pool.borrow(key: "story", url: rig.movieURL(), priority: .viewerPage)
+            _ = try #require(pool.replaceForDecoderBusy(key: "story", priority: .viewerPage))
             #expect(evicted)
-            _ = pool.wait(key: "rail", url: url, priority: .onScreen, wantsPlay: true) { woken = true }
             pool.giveBack(key: "story", player: story, priority: .viewerPage)
-            #expect(await waitForPlayback { woken })
 
-            let back = try #require(pool.borrow(key: "rail", url: url, priority: .onScreen))
+            let back = pool.borrow(key: "rail", url: url, priority: .onScreen)
             let resumeMs = try #require(pool.takeResumeMs(for: "rail", player: back))
             #expect(abs(resumeMs - kept) <= 300)
             back.seek(toMillis: resumeMs)
@@ -303,8 +273,8 @@ extension EngineTests {
             defer { rig.end() }
             let pool = rig.pool(maxPlayers: 2)
             defer { pool.release() }
-            let held = try #require(pool.borrow(key: "held", url: rig.movieURL(), priority: .onScreen))
-            let idle = try #require(pool.borrow(key: "idle", url: rig.movieURL(), priority: .onScreen))
+            let held = pool.borrow(key: "held", url: rig.movieURL(), priority: .onScreen)
+            let idle = pool.borrow(key: "idle", url: rig.movieURL(), priority: .onScreen)
             pool.giveBack(key: "idle", player: idle, priority: .onScreen)
             let log = EventLog(held)
             held.play()
@@ -325,18 +295,18 @@ extension EngineTests {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
             var built = 0
-            let pool = rig.pool(maxPlayers: 1, ceiling: 3, makePlayer: { item in
+            let pool = rig.pool(maxPlayers: 1, makePlayer: { item in
                 built += 1
                 let player = DigiaVideoPlayer(player: AVPlayer(playerItem: item))
                 player.output = .pixelBuffers
                 return player
             })
             defer { pool.release() }
-            let kept = try #require(pool.borrow(key: "a", url: rig.movieURL(), priority: .onScreen))
-            let extra = try #require(pool.borrow(key: "b", url: rig.movieURL(), priority: .onScreen))
+            let kept = pool.borrow(key: "a", url: rig.movieURL(), priority: .onScreen)
+            let extra = pool.borrow(key: "b", url: rig.movieURL(), priority: .onScreen)
             pool.giveBack(key: "b", player: extra, priority: .onScreen)
 
-            let reused = try #require(pool.borrow(key: "c", url: rig.movieURL(), priority: .onScreen))
+            let reused = pool.borrow(key: "c", url: rig.movieURL(), priority: .onScreen)
             #expect(reused === extra)
             #expect(built == 2)
             let log = EventLog(reused)

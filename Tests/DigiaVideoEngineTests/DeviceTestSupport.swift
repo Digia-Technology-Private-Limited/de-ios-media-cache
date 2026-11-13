@@ -230,10 +230,9 @@ final class DeviceRig {
         loader.playerItem(for: url) ?? AVPlayerItem(url: url)
     }
 
-    func pool(maxPlayers: Int, ceiling: Int? = nil, onCeilingRefused: (@MainActor () -> Void)? = nil,
-              makePlayer: (@MainActor (AVPlayerItem) -> DigiaVideoPlayer)? = nil) -> VideoPlayerPool {
+    func pool(maxPlayers: Int, makePlayer: (@MainActor (AVPlayerItem) -> DigiaVideoPlayer)? = nil) -> VideoPlayerPool {
         VideoPlayerPool(
-            maxPlayers: maxPlayers, ceiling: ceiling, onCeilingRefused: onCeilingRefused,
+            maxPlayers: maxPlayers,
             makeItem: { [unowned self] in self.item($0) },
             releaseItem: { [loader] in loader.cancelLoading(for: $0) },
             makePlayer: makePlayer ?? { item in

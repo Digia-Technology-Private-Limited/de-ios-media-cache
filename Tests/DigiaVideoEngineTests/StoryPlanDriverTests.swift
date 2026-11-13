@@ -89,7 +89,7 @@ extension EngineTests {
             // Swiping back borrows page 1's key: the same player, with the same item.
             let back = pool.borrow(key: key(1), url: URL(string: stories[1])!, priority: .viewerPage)
             #expect(back === left)
-            #expect(back?.avPlayer.currentItem === item)
+            #expect(back.avPlayer.currentItem === item)
             #expect(pool.priority(of: key(1)) == .viewerPage)
             driver.cancelAll()
         }
@@ -184,7 +184,7 @@ extension EngineTests {
         func handoverKeepsTheCardsPlayer() throws {
             let pool = pool(size: 1)
             let card = URL(string: remote[0])!
-            let tile = try #require(pool.borrow(key: key(0), url: card, priority: .onScreen))
+            let tile = pool.borrow(key: key(0), url: card, priority: .onScreen)
             let item = tile.avPlayer.currentItem
 
             let handover = storyRailHandover(url: card, playing: true, key: key(0), pool: pool)
@@ -197,14 +197,14 @@ extension EngineTests {
 
             #expect(handover != nil)
             #expect(page === tile, "the viewer's page plays the card's own player")
-            #expect(page?.avPlayer.currentItem === item, "with the same item: nothing reloads, no black frame")
+            #expect(page.avPlayer.currentItem === item, "with the same item: nothing reloads, no black frame")
         }
 
         // Guards the `playing` check in `storyRailHandover`.
         @Test("a tap on a card that is not playing opens the viewer with nothing handed over")
         func stillCardHandsNothingOver() throws {
             let pool = pool(size: 2)
-            _ = try #require(pool.borrow(key: key(0), url: URL(string: remote[0])!, priority: .onScreen))
+            _ = pool.borrow(key: key(0), url: URL(string: remote[0])!, priority: .onScreen)
 
             #expect(storyRailHandover(url: URL(string: remote[0])!, playing: false, key: key(0), pool: pool) == nil)
             #expect(

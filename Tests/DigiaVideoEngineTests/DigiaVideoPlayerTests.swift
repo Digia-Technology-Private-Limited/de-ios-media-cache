@@ -41,6 +41,14 @@ extension EngineTests {
             #expect(videoFailure(error: AVError(.failedToLoadMediaData), errorLogStatus: nil) == .network)
         }
 
+        // Guards the decoder-busy case of the AVError list (D2): no free decoder and a media
+        // services reset are decoder busy, not a content failure.
+        @Test("no free decoder and a media services reset are decoder busy")
+        func decoderBusyList() {
+            #expect(videoFailure(error: AVError(.decoderTemporarilyUnavailable), errorLogStatus: nil) == .decoderBusy)
+            #expect(videoFailure(error: AVError(.mediaServicesWereReset), errorLogStatus: nil) == .decoderBusy)
+        }
+
         // Guards the 4xx range on the error-log status: a stream's 5xx stays unreported.
         @Test("a 5xx in the error log is a network failure, a 4xx is HTTP")
         func errorLogRange() {

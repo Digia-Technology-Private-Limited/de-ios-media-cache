@@ -11,11 +11,9 @@ extension EngineTests {
     @MainActor
     @Suite("VideoPlayerPool", .tags(.media, .unit))
     struct VideoPlayerPoolTests {
-        private func pool(
-            size: Int, ceiling: Int? = nil, time: FakeTime = FakeTime(), onRefused: @escaping @MainActor () -> Void = {}
-        ) -> VideoPlayerPool {
+        private func pool(size: Int, time: FakeTime = FakeTime()) -> VideoPlayerPool {
             VideoPlayerPool(
-                maxPlayers: size, ceiling: ceiling, onCeilingRefused: onRefused,
+                maxPlayers: size,
                 clock: { time.now }, schedule: { time.schedule($0, $1) },
                 makeItem: { AVPlayerItem(url: $0) })
         }
@@ -58,122 +56,119 @@ extension EngineTests {
             #expect(size(16 * gib) == 4)
         }
 
-        // Guards `livePlayerCeiling` (OD-24): the four decoder sessions iOS is assumed to have, minus one
-        // for the host app's own video, and never below the pool size.
-        @Test("the live-player ceiling is three, or the pool size when that is larger")
-        func ceilingFormula() {
-            #expect(livePlayerCeiling(poolSize: 2) == 3)
-            #expect(livePlayerCeiling(poolSize: 3) == 3)
-            #expect(livePlayerCeiling(poolSize: 4) == 4)
-            #expect(livePlayerCeiling(poolSize: 1, decoderSessions: 2) == 1)
-        }
-
-        // Guards the `holders.count >= ceiling` gate in `borrow`: below it every borrow of either stage
-        // is served (an extra above the pool size) and nobody is taken back.
-        @Test("below the ceiling everyone gets a player and nobody is evicted")
-        func belowTheCeilingEveryoneIsServed() {
-            let pool = pool(size: 1, ceiling: 4)
+        // Guards the removed ceiling in `borrow`: above the pool size every borrow of either stage gets
+        // its own player and nobody is taken.
+        @Test("with no ceiling every borrow gets a player and nobody is evicted")
+        func everyBorrowIsServed() {
+            let pool = pool(size: 1)
             var evicted = 0
-            for (key, priority) in [("a", PoolPriority.onScreen), ("b", .onScreen), ("c", .viewerNext), ("d", .viewerPage)] {
-                #expect(pool.borrow(key: key, url: url(key), priority: priority) != nil, "\(key)")
+            for (key, priority) in [("a", PoolPriority.onScreen), ("b", .onScreen), ("c", .viewerNext), ("d", .viewerPage), ("e", .onScreen)] {
+                _ = pool.borrow(key: key, url: url(key), priority: priority)
                 _ = pool.observeEviction(of: key) { evicted += 1 }
             }
 
-            #expect(pool.livePlayerCount == 4)
+            #expect(pool.livePlayerCount == 5)
             #expect(evicted == 0)
         }
 
-        // Guards the Stage-2 branch at the ceiling in `borrow`: refused (its still), and reported.
-        @Test("a Stage-2 borrow at the ceiling is refused and reported")
-        func stageTwoRefusedAtTheCeiling() {
-            var refused = 0
-            let pool = pool(size: 1, ceiling: 2, onRefused: { refused += 1 })
-            _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
-            _ = pool.borrow(key: "b", url: url("b"), priority: .viewerPage)
-
-            #expect(pool.borrow(key: "c", url: url("c"), priority: .onScreen) == nil)
-
-            #expect(refused == 1)
-            #expect(pool.heldKeys == ["a", "b"])
-            #expect(pool.livePlayerCount == 2)
-        }
-
-        // Guards `.min(by: seq)` over the holders with no Stage-1 hold in `borrow`, and `evict`'s observer
-        // call: Stage 1 takes the least recently borrowed Stage-2 holder, and that holder is told.
-        @Test("Stage 1 at the ceiling takes the least recently borrowed Stage-2 holder")
-        func stageOneTakesTheLeastRecentStageTwoHolder() throws {
-            let pool = pool(size: 1, ceiling: 2)
-            let first = try #require(pool.borrow(key: "a", url: url("a"), priority: .onScreen))
-            _ = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
-            _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen) // a is the most recent now
+        // Guards the paused-first sort key in `decoderBusyVictim`: a paused holder goes before an older
+        // playing one, and within paused the least recently borrowed goes first.
+        @Test("decoder busy takes the least recently borrowed paused holder before an older playing one")
+        func decoderBusyTakesPausedFirst() throws {
+            let pool = pool(size: 4)
+            pool.borrow(key: "playing", url: url("a"), priority: .onScreen).avPlayer.play()
+            _ = pool.borrow(key: "paused-old", url: url("b"), priority: .onScreen)
+            _ = pool.borrow(key: "paused-new", url: url("c"), priority: .onScreen)
+            let busy = pool.borrow(key: "busy", url: url("d"), priority: .onScreen)
+            busy.avPlayer.play()
             var evicted: [String] = []
-            for key in ["a", "b"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+            for key in ["playing", "paused-old", "paused-new"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+            var reports: [(Int, Bool)] = []
+            pool.onDecoderBusy = { reports.append(($0, $1)) }
 
-            #expect(pool.borrow(key: "page", url: url("p"), priority: .viewerPage) != nil)
+            let fresh = try #require(pool.replaceForDecoderBusy(key: "busy", priority: .onScreen))
 
-            #expect(evicted == ["b"])
-            #expect(pool.heldKeys == ["a", "page"])
-            #expect(pool.heldPlayer(for: "a") === first)
-            #expect(pool.livePlayerCount == 2)
+            #expect(evicted == ["paused-old"])
+            #expect(fresh === busy)
+            #expect(pool.heldKeys == ["playing", "paused-new", "busy"])
+            #expect(reports.count == 1 && reports[0].0 == 4 && reports[0].1)
         }
 
-        // Guards `holds.allSatisfy { !$0.isStage1 }` in `borrow` and the missing refusal for Stage 1: with
-        // only Stage-1 holders at the ceiling, a Stage-1 borrow goes one over and takes nobody's player.
-        @Test("Stage 1 never takes a Stage-1 holder's player and is never refused")
-        func stageOneIsNeverRefusedAndNeverTakesStageOne() {
-            let pool = pool(size: 1, ceiling: 2)
+        // Guards the `seq` order within the playing group in `decoderBusyVictim`, and `key` exclusion: the
+        // borrower, though the oldest, is never its own victim.
+        @Test("with only playing holders decoder busy takes the least recently borrowed, never itself")
+        func decoderBusyTakesOldestPlayingNeverItself() throws {
+            let pool = pool(size: 4)
+            let busy = pool.borrow(key: "busy", url: url("z"), priority: .onScreen)
+            for key in ["a", "b"] { pool.borrow(key: key, url: url(key), priority: .onScreen).avPlayer.play() }
+            busy.avPlayer.play()
+            var evicted: [String] = []
+            for key in ["busy", "a", "b"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+
+            _ = try #require(pool.replaceForDecoderBusy(key: "busy", priority: .onScreen))
+
+            #expect(evicted == ["a"])
+        }
+
+        // Guards `stage1 ||` in `decoderBusyVictim`: a Stage-2 borrower never takes a holder with a
+        // Stage-1 hold (a rail borrow of the viewer's key included); with nothing else it gets nil.
+        @Test("a Stage-2 decoder-busy borrower never takes a story page's player")
+        func stageTwoNeverTakesStageOne() {
+            let pool = pool(size: 4)
             _ = pool.borrow(key: "page", url: url("p"), priority: .viewerPage)
+            _ = pool.borrow(key: "page", url: url("p"), priority: .onScreen)
             _ = pool.borrow(key: "next", url: url("n"), priority: .viewerNext)
+            _ = pool.borrow(key: "busy", url: url("b"), priority: .onScreen)
             var evicted = 0
             for key in ["page", "next"] { _ = pool.observeEviction(of: key) { evicted += 1 } }
+            var replaced: Bool?
+            pool.onDecoderBusy = { replaced = $1 }
 
-            #expect(pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev) != nil)
+            #expect(pool.replaceForDecoderBusy(key: "busy", priority: .onScreen) == nil)
 
             #expect(evicted == 0)
-            #expect(pool.livePlayerCount == 3, "one over the ceiling")
+            #expect(replaced == false)
+            #expect(pool.heldKeys == ["page", "next", "busy"])
         }
 
-        // Guards the per-hold check in `borrow` (R1-10, OD-24): a rail card borrowing the viewer page's key
-        // adds a Stage-2 hold but never makes the key a Stage-2 holder, even when it is the oldest.
-        @Test("a rail borrow of the viewer's key never makes it evictable")
-        func railBorrowOfTheViewersKeyDoesNotMakeItEvictable() {
-            let pool = pool(size: 1, ceiling: 2)
-            _ = pool.borrow(key: "story-1", url: url("a"), priority: .viewerPage)
-            _ = pool.borrow(key: "story-1", url: url("a"), priority: .onScreen)
-            _ = pool.borrow(key: "other", url: url("b"), priority: .onScreen)
-            var evicted: [String] = []
-            for key in ["story-1", "other"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+        // Guards `replace &&` in `replaceForDecoderBusy`: the prop off takes nobody, but still reports.
+        @Test("replace false takes nobody's player")
+        func replaceOffTakesNobody() {
+            let pool = pool(size: 4)
+            _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            _ = pool.borrow(key: "busy", url: url("b"), priority: .onScreen)
+            var evicted = 0
+            _ = pool.observeEviction(of: "a") { evicted += 1 }
+            var reports = 0
+            pool.onDecoderBusy = { _, _ in reports += 1 }
 
-            _ = pool.borrow(key: "next", url: url("c"), priority: .viewerNext)
+            #expect(pool.replaceForDecoderBusy(key: "busy", priority: .onScreen, replace: false) == nil)
 
-            #expect(evicted == ["other"])
-            #expect(pool.heldKeys == ["story-1", "next"])
+            #expect(evicted == 0)
+            #expect(reports == 1)
         }
 
-        // Guards `holds.remove(at:)` in `giveBack` (OD-10, R2-06a): once the viewer lets its page go, the key
-        // is a Stage-2 holder again and the next Stage-1 borrow can take it.
-        @Test("a key drops to Stage 2 when the viewer gives it back")
-        func keyDropsToStageTwoWhenTheViewerLetsGo() throws {
-            let pool = pool(size: 1, ceiling: 2)
-            let story = try #require(pool.borrow(key: "story-1", url: url("a"), priority: .viewerPage))
-            _ = pool.borrow(key: "story-1", url: url("a"), priority: .onScreen)
-            _ = pool.borrow(key: "other", url: url("b"), priority: .viewerNext)
-            var evicted: [String] = []
-            _ = pool.observeEviction(of: "story-1") { evicted.append("story-1") }
+        // Guards `replaceItem(of: holder.player…)` in `replaceForDecoderBusy`: the borrower keeps its player
+        // object but gets a new item of its URL, so it opens a new decoder.
+        @Test("a replacement gives the borrower a new item on the same player")
+        func replacementGivesANewItem() throws {
+            let pool = pool(size: 4)
+            _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            let busy = pool.borrow(key: "busy", url: url("b"), priority: .onScreen)
+            let failedItem = busy.avPlayer.currentItem
 
-            pool.giveBack(key: "story-1", player: story, priority: .viewerPage)
-            #expect(pool.priority(of: "story-1") == .onScreen)
-            _ = pool.borrow(key: "page", url: url("c"), priority: .viewerPage)
+            let fresh = try #require(pool.replaceForDecoderBusy(key: "busy", priority: .onScreen))
 
-            #expect(evicted == ["story-1"])
-            #expect(pool.livePlayerCount == 2)
+            #expect(fresh === busy)
+            #expect(fresh.avPlayer.currentItem !== failedItem)
+            #expect((fresh.avPlayer.currentItem?.asset as? AVURLAsset)?.url == url("b"))
         }
 
         // Guards `player.pause()` in `giveBack`.
         @Test("giving a player back pauses it")
         func giveBackPauses() throws {
             let pool = pool(size: 2)
-            let player = try #require(pool.borrow(key: "k", url: url("a"), priority: .onScreen))
+            let player = pool.borrow(key: "k", url: url("a"), priority: .onScreen)
             player.avPlayer.play()
             #expect(player.avPlayer.rate > 0)
 
@@ -193,12 +188,12 @@ extension EngineTests {
         @Test("a holder that gave the player back gets none of the next holder's events")
         func giveBackDropsObservers() throws {
             let pool = pool(size: 1)
-            let player = try #require(pool.borrow(key: "a", url: url("a"), priority: .onScreen))
+            let player = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
             let first = ResetCounter()
             player.add(observer: first)
             pool.giveBack(key: "a", player: player, priority: .onScreen)
 
-            let next = try #require(pool.borrow(key: "b", url: url("b"), priority: .onScreen))
+            let next = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
 
             #expect(next === player, "the free player is reused for the next key")
             #expect(first.resets == 0)
@@ -210,12 +205,12 @@ extension EngineTests {
         @Test("the owner gets the reset of a re-point made after the last give-back, until release")
         func ownerOutlivesGiveBack() throws {
             let pool = pool(size: 1)
-            let player = try #require(pool.borrow(key: "a", url: url("a"), priority: .onScreen))
+            let player = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
             let owner = ResetCounter()
             player.owner = owner
             pool.giveBack(key: "a", player: player, priority: .onScreen)
 
-            let next = try #require(pool.borrow(key: "b", url: url("b"), priority: .onScreen))
+            let next = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
             #expect(next === player)
             #expect(owner.resets == 1)
 
@@ -229,10 +224,10 @@ extension EngineTests {
         @Test("an extra player given back is parked, then destroyed 8 s later, each on its own clock")
         func extrasAreParkedThenDestroyed() throws {
             let time = FakeTime()
-            let pool = pool(size: 1, ceiling: 4, time: time)
+            let pool = pool(size: 1, time: time)
             _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
-            let extra1 = try #require(pool.borrow(key: "b", url: url("b"), priority: .onScreen))
-            let extra2 = try #require(pool.borrow(key: "c", url: url("c"), priority: .onScreen))
+            let extra1 = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
+            let extra2 = pool.borrow(key: "c", url: url("c"), priority: .onScreen)
 
             pool.giveBack(key: "b", player: extra1, priority: .onScreen)
             #expect(extra1.avPlayer.currentItem != nil, "parked, not destroyed")
@@ -256,13 +251,13 @@ extension EngineTests {
         @Test("a parked extra is reused by the next borrow and survives the trim while held")
         func parkedExtraIsReused() throws {
             let time = FakeTime()
-            let pool = pool(size: 1, ceiling: 4, time: time)
+            let pool = pool(size: 1, time: time)
             _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
-            let extra = try #require(pool.borrow(key: "b", url: url("b"), priority: .onScreen))
+            let extra = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
             pool.giveBack(key: "b", player: extra, priority: .onScreen)
             time.advance(to: 3)
 
-            let reused = try #require(pool.borrow(key: "c", url: url("c"), priority: .onScreen))
+            let reused = pool.borrow(key: "c", url: url("c"), priority: .onScreen)
             time.advance(to: 20)
 
             #expect(reused === extra)
@@ -274,14 +269,14 @@ extension EngineTests {
         // players held only as the story's previous page, whose holders are told; everything else stays.
         @Test("memory pressure destroys idle players and the previous-page hold, and nothing else")
         func memoryPressureReleasesIdlePlayers() throws {
-            let pool = pool(size: 2, ceiling: 6)
+            let pool = pool(size: 2)
             _ = pool.borrow(key: "page", url: url("p"), priority: .viewerPage)
             _ = pool.borrow(key: "next", url: url("n"), priority: .viewerNext)
-            let prev = try #require(pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev))
+            let prev = pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev)
             _ = pool.borrow(key: "shared", url: url("s"), priority: .viewerPrev)
             _ = pool.borrow(key: "shared", url: url("s"), priority: .onScreen)
-            let idleA = try #require(pool.borrow(key: "idle-a", url: url("x"), priority: .onScreen))
-            let idleB = try #require(pool.borrow(key: "idle-b", url: url("y"), priority: .onScreen))
+            let idleA = pool.borrow(key: "idle-a", url: url("x"), priority: .onScreen)
+            let idleB = pool.borrow(key: "idle-b", url: url("y"), priority: .onScreen)
             pool.giveBack(key: "idle-a", player: idleA, priority: .onScreen)
             pool.giveBack(key: "idle-b", player: idleB, priority: .onScreen)
             var told: [String] = []
@@ -301,76 +296,63 @@ extension EngineTests {
             override func currentTime() -> CMTime { CMTime(seconds: 5, preferredTimescale: 600) }
         }
 
-        private func playheadPool(size: Int, ceiling: Int) -> VideoPlayerPool {
+        private func playheadPool(size: Int) -> VideoPlayerPool {
             VideoPlayerPool(
-                maxPlayers: size, ceiling: ceiling, clock: { 0 }, schedule: { _, _ in }, post: { _ in },
+                maxPlayers: size, clock: { 0 }, schedule: { _, _ in }, post: { _ in },
                 makeItem: { AVPlayerItem(url: $0) }, makePlayer: { DigiaVideoPlayer(player: PlayheadPlayer(playerItem: $0)) })
         }
 
-        // Guards `waits` in `borrow` (R3-01, OD-22): a story page whose previous-page hold memory
-        // pressure took starts from its own start when the user swipes back, not the kept playhead.
+        // Guards `evictedResume[key] = nil` in `evict` (R3-01, OD-22): a story page whose previous-page
+        // hold memory pressure took starts from its own start when the user swipes back.
         @Test("a previous page taken by memory pressure does not resume when it is borrowed again")
-        func keptPlayheadOnlyForAWaiter() throws {
-            let pool = playheadPool(size: 2, ceiling: 3)
-            _ = try #require(pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev))
+        func memoryPressureKeepsNoPlayhead() {
+            let pool = playheadPool(size: 2)
+            _ = pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev)
             pool.onMemoryPressure()
 
-            let back = try #require(pool.borrow(key: "prev", url: url("v"), priority: .viewerPage))
+            let back = pool.borrow(key: "prev", url: url("v"), priority: .viewerPage)
 
             #expect(pool.takeResumeMs(for: "prev", player: back) == nil)
         }
 
-        // Guards the `ceiling` limit on `evictedResume` in `take(_:of:)` (R3-04, N8): kept playheads of
-        // keys that never wait or borrow again do not build up over a session.
-        @Test("kept playheads of keys that never wait are capped at the ceiling")
-        func keptPlayheadsAreCapped() throws {
-            let pool = playheadPool(size: 2, ceiling: 3)
-            for round in 0..<2 {
-                for index in 0..<3 {
-                    _ = try #require(pool.borrow(key: "card-\(round)-\(index)", url: url("c\(round)\(index)"), priority: .onScreen))
-                }
-                // Stage 1 takes all three, then lets go.
-                let pages = try (0..<3).map { index in
-                    ("page-\(round)-\(index)", try #require(pool.borrow(key: "page-\(round)-\(index)", url: url("p\(round)\(index)"), priority: .viewerPage)))
-                }
-                for (key, player) in pages { pool.giveBack(key: key, player: player, priority: .viewerPage) }
-            }
+        // Guards `evictedMs` in `borrow` (decision 2a): a video a replacement took resumes at its kept
+        // playhead when it is shown again, with no wait in between.
+        @Test("a taken video resumes at its kept playhead when borrowed again")
+        func takenVideoResumesAtItsPlayhead() throws {
+            let pool = playheadPool(size: 3)
+            _ = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            _ = pool.borrow(key: "busy", url: url("b"), priority: .onScreen)
+            _ = try #require(pool.replaceForDecoderBusy(key: "busy", priority: .onScreen))
 
-            #expect(pool.keptPlayheadCount == 3)
-        }
-
-        // Guards `evict(key:)` in `onMemoryPressure` keeping no playhead (R4-02): a story page always
-        // restarts, so a kept entry for the previous page would only push the oldest taken video's
-        // playhead out of the capped map.
-        @Test("memory pressure on the previous page keeps the taken videos' playheads")
-        func memoryPressureKeepsTakenPlayheads() throws {
-            let pool = playheadPool(size: 3, ceiling: 3)
-            for key in ["a", "b", "c"] {
-                _ = try #require(pool.borrow(key: key, url: url(key), priority: .onScreen))
-            }
-            // The story viewer takes all three; each canvas video waits.
-            let pages: [(String, PoolPriority)] = [("prev", .viewerPrev), ("page", .viewerPage), ("next", .viewerNext)]
-            let held = try pages.map { key, rank in (key, rank, try #require(pool.borrow(key: key, url: url(key), priority: rank))) }
-            for key in ["a", "b", "c"] {
-                _ = pool.wait(key: key, url: url(key), priority: .onScreen, wantsPlay: true, onAvailable: {})
-            }
-
-            pool.onMemoryPressure()
-            for (key, rank, player) in held.dropFirst() { pool.giveBack(key: key, player: player, priority: rank) }
-            let back = try #require(pool.borrow(key: "a", url: url("a"), priority: .onScreen))
+            let back = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
 
             #expect(pool.takeResumeMs(for: "a", player: back) == 5_000)
+        }
+
+        // Guards the `keptPlayheadLimit` cap on `evictedResume` in `take(_:of:)` (N8): kept playheads of keys
+        // that are never shown again do not build up over a session.
+        @Test("kept playheads of taken keys are capped")
+        func keptPlayheadsAreCapped() throws {
+            let pool = playheadPool(size: 2)
+            for index in 0..<(VideoPlayerPool.keptPlayheadLimit + 3) {
+                _ = pool.borrow(key: "card-\(index)", url: url("c\(index)"), priority: .onScreen)
+                let busy = pool.borrow(key: "busy-\(index)", url: url("b\(index)"), priority: .onScreen)
+                _ = try #require(pool.replaceForDecoderBusy(key: "busy-\(index)", priority: .onScreen))
+                pool.giveBack(key: "busy-\(index)", player: busy, priority: .onScreen)
+            }
+
+            #expect(pool.keptPlayheadCount == VideoPlayerPool.keptPlayheadLimit)
         }
 
         // Guards `notifyEvicted(key)` after a re-point in `borrow` (OD-10, R2-06c).
         @Test("a borrow of a held key with another URL tells the other holders")
         func repointTellsTheOtherHolders() throws {
             let pool = pool(size: 2)
-            let player = try #require(pool.borrow(key: "canvas", url: url("light"), priority: .onScreen))
+            let player = pool.borrow(key: "canvas", url: url("light"), priority: .onScreen)
             var told = 0
             _ = pool.observeEviction(of: "canvas") { told += 1 }
 
-            let repointed = try #require(pool.borrow(key: "canvas", url: url("dark"), priority: .onScreen))
+            let repointed = pool.borrow(key: "canvas", url: url("dark"), priority: .onScreen)
 
             #expect(repointed === player)
             #expect(told == 1)
@@ -385,7 +367,7 @@ extension EngineTests {
             let pool = pool(size: 2)
             for index in 0 ..< 50 {
                 let key = "card-\(index)"
-                guard let player = pool.borrow(key: key, url: url("v\(index % 7)"), priority: .onScreen) else { continue }
+                let player = pool.borrow(key: key, url: url("v\(index % 7)"), priority: .onScreen)
                 let observer = pool.observeEviction(of: key) {}
                 pool.removeEvictionObserver(observer, for: key)
                 pool.giveBack(key: key, player: player, priority: .onScreen)
@@ -427,19 +409,20 @@ extension EngineTests {
             let defaults = try #require(VideoPoolCases.file?["defaults"] as? [String: Any])
             let entry = try #require(VideoPoolCases.cases.first { $0["id"] as? String == id })
             let poolConfig = (entry["pool"] ?? defaults["pool"]) as? [String: Int] ?? [:]
+            // A player opened while this many keys are held already fails with decoder busy.
+            let capacity = poolConfig["decoderCapacity"] ?? 3
+            let playheadMs = poolConfig["playheadMs"]
             var playerIds: [ObjectIdentifier: String] = [:]
             var pending: [@MainActor () -> Void] = []
-            var reports = 0
             var evicted: [String] = []
             var woken: [String] = []
             var observed: Set<String> = []
-            var tokens: [String: UUID] = [:]
             let pool = VideoPlayerPool(
-                maxPlayers: poolConfig["size"] ?? 3, ceiling: poolConfig["ceiling"] ?? 3, onCeilingRefused: { reports += 1 },
+                maxPlayers: poolConfig["size"] ?? 3,
                 clock: { 0 }, schedule: { _, _ in }, post: { pending.append($0) },
                 makeItem: { AVPlayerItem(url: $0) },
                 makePlayer: { item in
-                    let player = AVPlayer(playerItem: item)
+                    let player: AVPlayer = playheadMs.map { FixedPlayheadPlayer(playerItem: item, ms: $0) } ?? AVPlayer(playerItem: item)
                     playerIds[ObjectIdentifier(player)] = "p\(playerIds.count + 1)"
                     return DigiaVideoPlayer(player: player)
                 })
@@ -457,27 +440,30 @@ extension EngineTests {
                 switch op {
                 case "borrow":
                     if observed.insert(key).inserted { _ = pool.observeEviction(of: key) { evicted.append(key) } }
-                    // `wantsPlay` on a borrow only orders a queue, and iOS queues through `wait`.
-                    let player = pool.borrow(key: key, url: url, priority: rank)
-                    if let result = expect["result"] as? String {
-                        #expect((player == nil ? "refused" : "granted") == result, "\(at)")
+                    let opensDecoder = pool.heldPlayer(for: key) == nil
+                    let busy = opensDecoder && pool.heldKeys.count >= capacity
+                    var player: DigiaVideoPlayer? = pool.borrow(key: key, url: url, priority: rank)
+                    let resumeMs = player.flatMap { pool.takeResumeMs(for: key, player: $0) }
+                    var result = "granted"
+                    if busy, let failed = player {
+                        // The showing's decoder-busy path: replace by its prop, else give the hold back.
+                        let replace = step["replaceOnDecoderBusy"] as? Bool ?? true
+                        player = pool.replaceForDecoderBusy(key: key, priority: rank, replace: replace)
+                        if player == nil { pool.giveBack(key: key, player: failed, priority: rank) }
+                        result = player == nil ? "still" : "replaced"
                     }
+                    if wantsPlay { player?.avPlayer.play() } else { player?.avPlayer.pause() }
+                    if let expected = expect["result"] as? String { #expect(result == expected, "\(at)") }
                     if let id = expect["player"] as? String {
                         #expect(player.flatMap { playerIds[ObjectIdentifier($0.avPlayer)] } == id, "\(at)")
                     }
+                    if let expected = expect["resumeMs"] as? Int { #expect(resumeMs == Int64(expected), "\(at) resumeMs") }
                 case "giveBack":
                     let player = try #require(pool.heldPlayer(for: key), "\(at)")
                     pool.giveBack(key: key, player: player, priority: rank)
                 case "setWantsPlay":
-                    // Nobody gives way inside Stage 2 (decision 2): a holder's wish changes nothing in
-                    // the pool, so iOS keeps no holder flag. The case's later steps check exactly that.
-                    _ = try #require(pool.heldPlayer(for: key), "\(at)")
-                case "wait":
-                    tokens[key] = pool.wait(key: key, url: url, priority: rank, wantsPlay: wantsPlay) { woken.append(key) }
-                case "updateWait":
-                    pool.updateWait(try #require(tokens[key], "\(at)"), wantsPlay: wantsPlay)
-                case "cancelWait":
-                    pool.cancelWait(try #require(tokens[key], "\(at)"))
+                    let player = try #require(pool.heldPlayer(for: key), "\(at)")
+                    if wantsPlay { player.avPlayer.play() } else { player.avPlayer.pause() }
                 case "memoryPressure":
                     pool.onMemoryPressure()
                 case "turn":
@@ -489,8 +475,6 @@ extension EngineTests {
                 case "check":
                     if let held = expect["held"] as? Int { #expect(pool.heldKeys.count == held, "\(at) held") }
                     if let live = expect["live"] as? Int { #expect(pool.livePlayerCount == live, "\(at) live") }
-                    if let queue = expect["queue"] as? [String] { #expect(pool.queuedKeys == queue, "\(at) queue") }
-                    if let count = expect["ceilingReports"] as? Int { #expect(reports == count, "\(at) reports") }
                 default:
                     Issue.record("unknown op \(op) in \(at)")
                 }
@@ -500,4 +484,14 @@ extension EngineTests {
             }
         }
     }
+}
+
+/// A bare player parked at a fixed playhead, for the cases that check a kept playhead.
+private final class FixedPlayheadPlayer: AVPlayer {
+    private var ms: Int = 0
+    convenience init(playerItem: AVPlayerItem?, ms: Int) {
+        self.init(playerItem: playerItem)
+        self.ms = ms
+    }
+    override func currentTime() -> CMTime { CMTime(value: CMTimeValue(ms), timescale: 1_000) }
 }
