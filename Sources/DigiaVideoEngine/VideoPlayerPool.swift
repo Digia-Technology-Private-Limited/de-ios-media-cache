@@ -296,6 +296,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
         }
         holders[key] = nil
         player.pause()
+        // Nobody holds it now: no holder that gave it back gets the next holder's events.
+        player.removeAllObservers()
         let now = clock()
         let parked = holders.count + free.count >= maxPlayers
         free.append(FreePlayer(

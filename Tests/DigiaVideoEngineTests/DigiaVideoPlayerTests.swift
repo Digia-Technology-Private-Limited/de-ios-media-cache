@@ -37,7 +37,7 @@ struct VideoFailureTests {
 @Suite("DigiaVideoPlayer", .tags(.media, .unit))
 @MainActor
 struct DigiaVideoPlayerTests {
-    private final class Recorder: DigiaVideoPlayerDelegate {
+    private final class Recorder: DigiaVideoPlayerObserver {
         var firstFrames: [Int] = []
         var playing: [Bool] = []
         var failures: [VideoFailure] = []
@@ -91,7 +91,7 @@ struct DigiaVideoPlayerTests {
     func repointDropsLateEvent() async {
         let player = DigiaVideoPlayer()
         let recorder = Recorder()
-        player.delegate = recorder
+        player.add(observer: recorder)
         let old = item("old", status: .failed)
         player.replace(item: old)
         await settle()
@@ -111,7 +111,7 @@ struct DigiaVideoPlayerTests {
     func repointResetsPlaying() {
         let player = DigiaVideoPlayer()
         let recorder = Recorder()
-        player.delegate = recorder
+        player.add(observer: recorder)
         player.replace(item: item("a", status: .unknown))
         player.reportPlaying(true)
 
@@ -129,7 +129,7 @@ struct DigiaVideoPlayerTests {
         let player = DigiaVideoPlayer()
         player.output = .pixelBuffers
         let recorder = Recorder()
-        player.delegate = recorder
+        player.add(observer: recorder)
 
         player.replace(item: item("a", status: .unknown))
         await settle()
@@ -151,6 +151,26 @@ struct DigiaVideoPlayerTests {
         player.frameArrived(try buffer())
         player.frameArrived(try buffer())
         #expect(recorder.firstFrames == [90, 0], "once per item, again after the reset")
+        player.release()
+    }
+
+    // Guards the observer list in `add(observer:)` / `remove(observer:)` / `notify` (R1-01): two
+    // holders observe one player, and one that left gets nothing.
+    @Test("two observers both get an event; a removed one gets none")
+    func severalObservers() {
+        let player = DigiaVideoPlayer()
+        let first = Recorder()
+        let second = Recorder()
+        player.add(observer: first)
+        player.add(observer: second)
+        player.replace(item: item("a", status: .unknown))
+        #expect(first.resets.count == 1)
+        #expect(second.resets.count == 1)
+
+        player.remove(observer: first)
+        player.replace(item: item("b", status: .unknown))
+        #expect(first.resets.count == 1)
+        #expect(second.resets.count == 2)
         player.release()
     }
 }

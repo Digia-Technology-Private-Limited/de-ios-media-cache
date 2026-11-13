@@ -182,6 +182,27 @@ struct VideoPlayerPoolTests {
         #expect(pool.heldKeys.isEmpty)
     }
 
+    private final class ResetCounter: DigiaVideoPlayerObserver {
+        var resets = 0
+        func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?) { resets += 1 }
+    }
+
+    // Guards `removeAllObservers()` in `giveBack` (R1-01): the holder that gave the player back is
+    // not told about the next holder's item.
+    @Test("a holder that gave the player back gets none of the next holder's events")
+    func giveBackDropsObservers() throws {
+        let pool = pool(size: 1)
+        let player = try #require(pool.borrow(key: "a", url: url("a"), priority: .onScreen))
+        let first = ResetCounter()
+        player.add(observer: first)
+        pool.giveBack(key: "a", player: player, priority: .onScreen)
+
+        let next = try #require(pool.borrow(key: "b", url: url("b"), priority: .onScreen))
+
+        #expect(next === player, "the free player is reused for the next key")
+        #expect(first.resets == 0)
+    }
+
     // Guards `parked` and `scheduleTrim` in `giveBack`, and the age check and reschedule in `trimParked`
     // (OD-24): an extra given back is kept, not destroyed; each is destroyed once it has been parked
     // 8 s, oldest first, and a younger one waits for its own 8 s.

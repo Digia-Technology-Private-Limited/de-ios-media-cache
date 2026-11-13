@@ -2,10 +2,10 @@ import AVFoundation
 import Foundation
 import QuartzCore
 
-/// What a `DigiaVideoPlayer` tells its user. Every call is on the main thread, and only for the
-/// item the player has now: a late event from an item it let go is dropped.
+/// What a `DigiaVideoPlayer` tells its observers. Every call is on the main thread, and only for
+/// the item the player has now: a late event from an item it let go is dropped.
 @MainActor
-public protocol DigiaVideoPlayerDelegate: AnyObject {
+public protocol DigiaVideoPlayerObserver: AnyObject {
     /// The item's first frame can be drawn. Sent once per item, and again after a reset.
     ///
     /// - `.layer`: the layer draws the frame turned already, so `width` and `height` are the
@@ -25,7 +25,7 @@ public protocol DigiaVideoPlayerDelegate: AnyObject {
     func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?)
 }
 
-public extension DigiaVideoPlayerDelegate {
+public extension DigiaVideoPlayerObserver {
     func videoPlayer(_ player: DigiaVideoPlayer, firstFrameWidth width: Double, height: Double, rotation: Int, durationMs: Int64?) {}
     func videoPlayer(_ player: DigiaVideoPlayer, isPlaying: Bool) {}
     func videoPlayer(_ player: DigiaVideoPlayer, isBuffering: Bool) {}
@@ -56,7 +56,6 @@ public final class DigiaVideoPlayer {
 
     /// The native player. Prefer the methods: they keep the play intent, loop and speed.
     public let avPlayer: AVPlayer
-    public weak var delegate: DigiaVideoPlayerDelegate?
     /// `.pixelBuffers` only: a new frame is ready for `latestBuffer()`. Main thread.
     public var onNewFrame: (() -> Void)?
     public var output: Output = .layer {
@@ -67,6 +66,9 @@ public final class DigiaVideoPlayer {
     private var videoOutput: AVPlayerItemVideoOutput?
     private var displayLink: CADisplayLink?
     private var layers: [WeakLayer] = []
+    /// Held weakly: several holders can observe one player at once (a floater and its joined
+    /// view).
+    private var observers: [WeakObserver] = []
     private var observations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
@@ -102,6 +104,32 @@ public final class DigiaVideoPlayer {
                 self.adopt(player.currentItem)
             }
         }
+    }
+
+    // MARK: - Observers
+
+    /// `observer` gets this player's events until it is removed or the player is given back for
+    /// good or released. Adding one already added does nothing.
+    public func add(observer: DigiaVideoPlayerObserver) {
+        observers.removeAll { $0.value == nil }
+        guard !released, !observers.contains(where: { $0.value === observer }) else { return }
+        observers.append(WeakObserver(value: observer))
+    }
+
+    /// A holder that gives the player back while others still hold it removes itself.
+    public func remove(observer: DigiaVideoPlayerObserver) {
+        observers.removeAll { $0.value == nil || $0.value === observer }
+    }
+
+    /// The pool calls it when the last hold lets go, so a holder that gave the player back never
+    /// gets the next holder's events.
+    public func removeAllObservers() {
+        observers.removeAll()
+    }
+
+    /// Calls `body` for each observer, on a copy, so an observer may add or remove inside it.
+    private func notify(_ body: (DigiaVideoPlayerObserver) -> Void) {
+        for observer in observers.compactMap(\.value) { body(observer) }
     }
 
     // MARK: - Commands
@@ -208,7 +236,7 @@ public final class DigiaVideoPlayer {
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         onNewFrame = nil
-        delegate = nil
+        observers.removeAll()
     }
 
     // MARK: - Reads
@@ -235,7 +263,7 @@ public final class DigiaVideoPlayer {
     // MARK: - Items
 
     /// The player was given `item` (or let its item go): it is left as a new one and, for an item,
-    /// the delegate is told.
+    /// the observers are told.
     func adopt(_ item: AVPlayerItem?) {
         guard !released, item !== attachedItem else { return }
         detachItem()
@@ -245,7 +273,7 @@ public final class DigiaVideoPlayer {
         if output == .pixelBuffers { attachOutput(to: item) }
         observe(item)
         reopened = true
-        delegate?.videoPlayer(self, didResetTo: (item.asset as? AVURLAsset)?.url)
+        notify { $0.videoPlayer(self, didResetTo: (item.asset as? AVURLAsset)?.url) }
         displayLink?.isPaused = false
     }
 
@@ -287,7 +315,7 @@ public final class DigiaVideoPlayer {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self, self.isCurrent(item) else { return }
-                        self.delegate?.videoPlayer(self, isBuffering: !keepingUp)
+                        self.notify { $0.videoPlayer(self, isBuffering: !keepingUp) }
                     }
                 }
             },
@@ -314,7 +342,7 @@ public final class DigiaVideoPlayer {
                 } else {
                     self.wantsPlay = false
                     self.avPlayer.pause()
-                    self.delegate?.videoPlayerDidEnd(self)
+                    self.notify { $0.videoPlayerDidEnd(self) }
                 }
             }
         }
@@ -324,7 +352,7 @@ public final class DigiaVideoPlayer {
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             MainActor.assumeIsolated {
                 guard let self, self.isCurrent(item) else { return }
-                self.delegate?.videoPlayer(self, didFail: videoFailure(of: item, error: error), error: error)
+                self.notify { $0.videoPlayer(self, didFail: videoFailure(of: item, error: error), error: error) }
             }
         }
     }
@@ -346,7 +374,7 @@ public final class DigiaVideoPlayer {
             // Draw the first frame even when nothing plays.
             displayLink?.isPaused = false
         case .failed:
-            delegate?.videoPlayer(self, didFail: videoFailure(of: item), error: item.error)
+            notify { $0.videoPlayer(self, didFail: videoFailure(of: item), error: item.error) }
         default:
             break
         }
@@ -364,7 +392,7 @@ public final class DigiaVideoPlayer {
     func reportPlaying(_ playing: Bool) {
         guard playing != reportedPlaying else { return }
         reportedPlaying = playing
-        delegate?.videoPlayer(self, isPlaying: playing)
+        notify { $0.videoPlayer(self, isPlaying: playing) }
     }
 
     // MARK: - Outputs
@@ -449,9 +477,12 @@ public final class DigiaVideoPlayer {
         // an odd quarter turn.
         var size = item.presentationSize
         if rotation % 180 == 90 { size = CGSize(width: size.height, height: size.width) }
-        delegate?.videoPlayer(
-            self, firstFrameWidth: Double(size.width), height: Double(size.height), rotation: rotation,
-            durationMs: Self.millis(item.duration))
+        let durationMs = Self.millis(item.duration)
+        notify {
+            $0.videoPlayer(
+                self, firstFrameWidth: Double(size.width), height: Double(size.height), rotation: rotation,
+                durationMs: durationMs)
+        }
     }
 
     /// `.layer`: once a layer is ready for display.
@@ -459,9 +490,12 @@ public final class DigiaVideoPlayer {
         guard output == .layer, !firstFrameSent, let item = attachedItem else { return }
         firstFrameSent = true
         let size = item.presentationSize
-        delegate?.videoPlayer(
-            self, firstFrameWidth: Double(size.width), height: Double(size.height), rotation: 0,
-            durationMs: Self.millis(item.duration))
+        let durationMs = Self.millis(item.duration)
+        notify {
+            $0.videoPlayer(
+                self, firstFrameWidth: Double(size.width), height: Double(size.height), rotation: 0,
+                durationMs: durationMs)
+        }
     }
 
     private static func millis(_ time: CMTime) -> Int64? {
@@ -487,6 +521,10 @@ private final class FrameBox: @unchecked Sendable {
 
     func get() -> CVPixelBuffer? { lock.withLock { buffer } }
     func set(_ buffer: CVPixelBuffer?) { lock.withLock { self.buffer = buffer } }
+}
+
+private struct WeakObserver {
+    weak var value: DigiaVideoPlayerObserver?
 }
 
 private struct WeakLayer {
