@@ -44,3 +44,9 @@ func waitUntilEngine(timeout: TimeInterval = 10.0, condition: () -> Bool) async 
 private func drainMainRunLoop(for seconds: TimeInterval) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
 }
+
+/// The parent of every suite in this target. `.serialized` here runs all of them one at a time,
+/// so the device suite's real AVPlayers never share the process with a unit suite's main-actor
+/// work. Beside them, its loads timed out about 1 run in 10 (R3-03). Nest new suites here too.
+@Suite(.serialized)
+enum EngineTests {}

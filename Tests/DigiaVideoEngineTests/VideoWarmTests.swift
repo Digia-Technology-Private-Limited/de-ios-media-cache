@@ -27,37 +27,39 @@ private actor FakeOrigin: RangeFetchClient {
     }
 }
 
-@Suite("Video warm", .tags(.media, .unit))
-struct VideoWarmTests {
-    private static let warmBytes = 64 * 1_024
-    private let origin = FakeOrigin()
-    private let video = URL(string: "https://warm.test/clip.mp4")!
+extension EngineTests {
+    @Suite("Video warm", .tags(.media, .unit))
+    struct VideoWarmTests {
+        private static let warmBytes = 64 * 1_024
+        private let origin = FakeOrigin()
+        private let video = URL(string: "https://warm.test/clip.mp4")!
 
-    private func store() -> MediaRangeCacheStore {
-        MediaRangeCacheStore(
-            folder: FileManager.default.temporaryDirectory
-                .appendingPathComponent("digia-video-engine-test-\(UUID().uuidString)", isDirectory: true),
-            client: origin)
-    }
+        private func store() -> MediaRangeCacheStore {
+            MediaRangeCacheStore(
+                folder: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("digia-video-engine-test-\(UUID().uuidString)", isDirectory: true),
+                client: origin)
+        }
 
-    // Guards `catch { return 0 }` in `warmVideoBytes`: a failed warm answers 0, so the throughput
-    // sample the story plan takes from it is never a fast one (V8-01).
-    @Test("a warm the origin refuses answers 0 bytes")
-    func failedWarmAnswersZero() async {
-        let delivered = await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store())
+        // Guards `catch { return 0 }` in `warmVideoBytes`: a failed warm answers 0, so the throughput
+        // sample the story plan takes from it is never a fast one (V8-01).
+        @Test("a warm the origin refuses answers 0 bytes")
+        func failedWarmAnswersZero() async {
+            let delivered = await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store())
 
-        #expect(delivered == 0)
-    }
+            #expect(delivered == 0)
+        }
 
-    // Guards `min(asked, Int(total))` in `warmVideoBytes`: a clip shorter than the window delivers
-    // all of it, not the window, so a short clip does not overstate throughput (V8-01).
-    @Test("a clip shorter than the window answers its own length")
-    func shortClipAnswersItsLength() async {
-        let clip = Data(repeating: 7, count: 10_000)
-        await origin.set(clip, for: video)
+        // Guards `min(asked, Int(total))` in `warmVideoBytes`: a clip shorter than the window delivers
+        // all of it, not the window, so a short clip does not overstate throughput (V8-01).
+        @Test("a clip shorter than the window answers its own length")
+        func shortClipAnswersItsLength() async {
+            let clip = Data(repeating: 7, count: 10_000)
+            await origin.set(clip, for: video)
 
-        let delivered = await warmVideoBytes(video.absoluteString, bytes: clip.count + 4_096, store: store())
+            let delivered = await warmVideoBytes(video.absoluteString, bytes: clip.count + 4_096, store: store())
 
-        #expect(delivered == clip.count)
+            #expect(delivered == clip.count)
+        }
     }
 }
