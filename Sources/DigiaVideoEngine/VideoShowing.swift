@@ -49,6 +49,27 @@ public enum VideoShowingFailure: Equatable, Sendable {
     case player(VideoFailure)
 }
 
+/// Where a showing is, the same five cases on every engine. `playing` and `paused` follow the
+/// player's rate.
+public enum VideoShowingState: Equatable {
+    /// In the pool's queue, on its still.
+    case waiting
+    /// Borrowing, or given up, with no player.
+    case pending
+    case playing(DigiaVideoPlayer)
+    case paused(DigiaVideoPlayer)
+    case failed(VideoShowingFailure)
+
+    public static func == (lhs: VideoShowingState, rhs: VideoShowingState) -> Bool {
+        switch (lhs, rhs) {
+        case (.waiting, .waiting), (.pending, .pending): return true
+        case let (.playing(a), .playing(b)), let (.paused(a), .paused(b)): return a === b
+        case let (.failed(a), .failed(b)): return a == b
+        default: return false
+        }
+    }
+}
+
 /// One video on screen, headless: everything a video view decides, so the view only draws
 /// (phase 3, `shared-video-showing-plan.md`). The rules, the same on every engine:
 ///
@@ -77,6 +98,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     @Published public private(set) var firstFrameShown = false
     @Published public private(set) var failure: VideoShowingFailure?
     @Published public private(set) var showSpinner = false
+    @Published public private(set) var state: VideoShowingState = .pending
 
     /// Once per opened URL and holder, at the view's first frame (`frameShown`).
     public var onFirstFrame: (() -> Void)?
@@ -167,9 +189,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             // A waiting still asked to play tries to borrow at once.
             if playing { attemptBorrow(retried: true) }
         }
+        defer { refreshState() }
         guard let player, failure == nil else { return }
         if appPaused {
             resumeWhenActive = playing
+            player.pause()
             return
         }
         if playing, seekPending { return }
@@ -196,21 +220,42 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The view left: gives the player back (or discards one of the showing's own key) and leaves
     /// the queue.
     public func close() {
-        releasePlayer()
-        spec = nil
-        openID &+= 1
-        retryPending = false
+        reset()
         appPaused = false
         resumeWhenActive = false
-        firstFrameShown = false
-        failure = nil
-        showSpinner = false
     }
 
     // MARK: - Private
 
+    /// Ends the current showing but keeps the app's background state, so a new URL or key shown
+    /// while inactive stays paused until `setAppActive(true)`.
+    private func reset() {
+        releasePlayer()
+        spec = nil
+        openID &+= 1
+        retryPending = false
+        firstFrameShown = false
+        failure = nil
+        showSpinner = false
+        refreshState()
+    }
+
+    private func refreshState() {
+        let next: VideoShowingState
+        if let failure {
+            next = .failed(failure)
+        } else if let player {
+            next = player.avPlayer.rate != 0 ? .playing(player) : .paused(player)
+        } else if waitToken != nil {
+            next = .waiting
+        } else {
+            next = .pending
+        }
+        if next != state { state = next }
+    }
+
     private func open(_ spec: VideoShowingSpec) {
-        close()
+        reset()
         self.spec = spec
         guard let url = mediaUsableURL(spec.url) else {
             fail(.invalidURL)
@@ -223,6 +268,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func attemptBorrow(retried: Bool) {
         guard let spec, let request, lease == nil, player == nil else { return }
+        defer { refreshState() }
         guard let player = pool.borrow(key: request.key, url: request.url, priority: spec.priority) else {
             if waitToken != nil { return }
             guard retried else {
@@ -267,6 +313,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     private func waitOrGiveUp() {
+        defer { refreshState() }
         guard let request, request.waits, let spec else {
             onGiveUp?()
             return
@@ -332,7 +379,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private func watchRate(of player: AVPlayer) {
         rateObserver = player.observe(\.rate, options: [.new]) { [weak self] player, _ in
             Task { @MainActor in
-                guard let self, self.player?.avPlayer === player, self.failure == nil, !self.seekPending,
+                guard let self, self.player?.avPlayer === player else { return }
+                self.refreshState()
+                guard self.failure == nil, !self.seekPending,
                       self.request?.waits == true else { return }
                 let playing = player.rate != 0
                 if !playing, VideoPlayerPool.isFinished(player) { return }
@@ -363,6 +412,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         firstFrameShown = false
         showSpinner = false
         waitOrGiveUp()
+        refreshState()
     }
 
     private func fail(_ cause: VideoShowingFailure) {
@@ -372,6 +422,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         spinnerTask?.cancel()
         // A failed showing plays nothing: its player goes back now, so a waiter starts (OD-24).
         releasePlayer()
+        refreshState()
         onFailure?(cause)
     }
 

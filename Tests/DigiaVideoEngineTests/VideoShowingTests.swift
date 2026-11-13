@@ -98,7 +98,8 @@ extension EngineTests {
             let pool = pool(size: 1)
             let video = showing(pool)
             video.show(VideoShowingSpec(url: movie, key: "a"))
-            #expect(video.player != nil)
+            let first = try #require(video.player)
+            #expect(await waitUntilEngine { first.avPlayer.currentTime().seconds >= 2 })
 
             // Stage 1 takes the only player (the pool's eviction observer tells the showing).
             let page = try #require(pool.borrow(key: "story", url: URL(string: movie)!, priority: .viewerPage))
@@ -109,6 +110,9 @@ extension EngineTests {
             pool.giveBack(key: "story", player: page, priority: .viewerPage)
             #expect(await waitUntilEngine { video.player != nil })
             #expect(!video.isWaiting)
+            let woken = try #require(video.player)
+            #expect(await waitUntilEngine { woken.avPlayer.rate != 0 })
+            #expect(woken.avPlayer.currentTime().seconds >= 1.9, "it resumed at the kept playhead")
             video.close()
         }
 
@@ -232,6 +236,68 @@ extension EngineTests {
 
             #expect(video.player == nil)
             #expect(gaveUp == 1)
+        }
+
+        // Guards that `fail` reports `onFailure` only (R1-03): give-up is refusal or eviction alone.
+        @Test("rule 6: a failure of a showing that does not wait reports onFailure and never gives up")
+        func failureDoesNotGiveUp() throws {
+            let pool = pool(size: 1)
+            let video = showing(pool)
+            var gaveUp = 0
+            var failures: [VideoShowingFailure] = []
+            video.onGiveUp = { gaveUp += 1 }
+            video.onFailure = { failures.append($0) }
+            video.show(VideoShowingSpec(url: url(0), key: "a", waitsForPlayer: false))
+            let player = try #require(video.player)
+
+            video.videoPlayer(player, didFail: .http(404), error: nil)
+
+            #expect(failures == [.player(.http(404))])
+            #expect(gaveUp == 0)
+            #expect(video.state == .failed(.player(.http(404))))
+        }
+
+        // Guards `refreshState()`: the published state follows the showing (R1-04).
+        @Test("state: pending, waiting, paused or playing from the rate, failed", .enabled(if: testkitAvailable, testkitSkipReason))
+        func stateFollowsTheShowing() async throws {
+            let pool = pool(size: 1)
+            let holder = showing(pool)
+            holder.show(VideoShowingSpec(url: movie, key: "a", autoplay: false))
+            let held = try #require(holder.player)
+            #expect(holder.state == .paused(held))
+            holder.setPlaying(true)
+            #expect(await waitUntilEngine { holder.state == .playing(held) })
+
+            let waiter = showing(pool)
+            waiter.show(VideoShowingSpec(url: url(1), key: "b"))
+            #expect(waiter.state == .pending, "refused once, the retry is pending")
+            waiter.frameApplied()
+            #expect(waiter.state == .waiting)
+
+            let invalid = showing(pool)
+            invalid.show(VideoShowingSpec(url: "{{video}}", key: "c"))
+            #expect(invalid.state == .failed(.invalidURL))
+            waiter.close()
+            holder.close()
+            #expect(holder.state == .pending)
+        }
+
+        // Guards `reset()` keeping `appPaused` when `open` replaces the showing (R1-05).
+        @Test("rule 8: a new URL shown while inactive stays paused until the app is active", .enabled(if: testkitAvailable, testkitSkipReason))
+        func newURLWhileInactiveStaysPaused() async throws {
+            let pool = pool(size: 2)
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: url(0), key: "a", autoplay: true))
+            video.setAppActive(false)
+
+            video.show(VideoShowingSpec(url: movie, key: "b", autoplay: true))
+            let player = try #require(video.player)
+            try await Task.sleep(nanoseconds: 500_000_000)
+            #expect(player.avPlayer.rate == 0, "it stays paused in the background")
+
+            video.setAppActive(true)
+            #expect(await waitUntilEngine { player.avPlayer.rate != 0 })
+            video.close()
         }
     }
 }
