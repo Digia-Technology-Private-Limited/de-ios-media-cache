@@ -9,8 +9,8 @@ import DigiaMediaCache
 // order. Case names follow Swift lowerCamelCase (intended difference).
 
 /// Who a pooled player is held for, highest first. Each hold keeps its rank; a rank's stage
-/// (`isStage1`) decides what happens at the live-player ceiling (OD-24): Stage 1 takes a Stage-2
-/// holder's player, Stage 2 is refused and shows its still.
+/// (`isStage1`) decides whose player a decoder-busy video may take: a Stage-2 video never takes a
+/// story page's player.
 public enum PoolPriority: Int, Sendable, Comparable {
     /// The story viewer's page on screen (Stage 1).
     case viewerPage = 0
@@ -23,7 +23,7 @@ public enum PoolPriority: Int, Sendable, Comparable {
     public static func < (lhs: PoolPriority, rhs: PoolPriority) -> Bool { lhs.rawValue < rhs.rawValue }
 
     /// The story viewer's own pages: the one on screen and the neighbours the plan keeps ready.
-    /// Never refused at the ceiling. Everything else is Stage 2.
+    /// Never taken by a Stage-2 video. Everything else is Stage 2.
     public var isStage1: Bool { self == .viewerPage || self == .viewerNext || self == .viewerPrev }
 }
 
@@ -42,17 +42,6 @@ public func maxPoolPlayers(deviceClass: DeviceClass) -> Int {
     case .mid: 3
     case .high: 4
     }
-}
-
-/// What iOS is assumed to run at once (OD-24). iOS has no API for decoder limits; Apple DTS's only
-/// stated figure is four concurrent players, and a paused player keeps its decoder.
-public let assumedDecoderSessions = 4
-
-/// The live-player ceiling (OD-24): the most players, pooled and extra, alive at once. The
-/// sessions this phone can count on, minus one left for the host app's own video, never below
-/// the pool size.
-public func livePlayerCeiling(poolSize: Int, decoderSessions: Int = assumedDecoderSessions) -> Int {
-    max(poolSize, decoderSessions - 1)
 }
 
 /// Classifies `ProcessInfo.physicalMemory`; thresholds are heuristics. Unknown (0) is the middle.
@@ -86,24 +75,23 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 ///   a key of its own and `discard`s it when it leaves, so nothing is left idle for a dead node.
 /// - A player whose item failed gets a new item on its next borrow: a borrow never inherits a
 ///   failure.
-/// - Two stages (OD-24, replaces OD-1's rank gate). Stage 1 is the story viewer's own pages
-///   (`PoolPriority.isStage1`), Stage 2 is everything else. Up to `maxPlayers` players are
-///   pooled; above that every borrow gets an extra player until `ceiling` (live holders). At the
-///   ceiling Stage 2 is refused (its still, reported through `onCeilingRefused`) and Stage 1
-///   takes the player of the least recently borrowed holder with no Stage-1 hold, playing or
-///   paused; it is told and shows its still, and its playhead is kept so it resumes there when it
-///   gets a player again (`takeResumeMs`). With no such holder Stage 1 goes one over the ceiling.
-/// - Wait queue (2026-11-12, `testkit/contracts/video-pool.md`). A refused or evicted Stage-2
-///   surface `wait`s while it is mounted. Waiters that want to play come before paused ones, first
-///   come first served within each group. A freed slot is reserved for the first waiter, whose
-///   `onAvailable` runs on the next main-queue turn; a Stage-2 borrow by anyone else counts
-///   reserved slots as taken, Stage 1 ignores them (a reservation it overruns lapses). Nobody
-///   gives way inside Stage 2: a held video, playing or paused, keeps its player.
+/// - No live-player ceiling (decoder-driven capacity, 2026-11-13): every borrow gets a player. Up
+///   to `maxPlayers` are pooled; above that a borrow gets an extra player. Capacity is met only
+///   when a player fails because no decoder is free (`VideoFailure.decoderBusy`): its showing
+///   calls `replaceForDecoderBusy`, which takes another holder's player, the least recently
+///   borrowed paused holder first, else the least recently borrowed playing one. Never the
+///   borrower's own key, and never a story page's (Stage 1, `PoolPriority.isStage1`) for a
+///   Stage-2 borrower. The holder taken is told and shows its still; its playhead is kept so it
+///   resumes there when it is shown again (`takeResumeMs`, decision 2a). Nobody takes a player
+///   back automatically.
+/// - Wait queue (2026-11-12): `wait` / `updateWait` / `cancelWait` and the wake path are kept but
+///   unused (owner, 2026-11-13): no showing waits any more. With no ceiling, a waiter whose key is
+///   not held is woken at once.
 /// - An extra given back is parked, not destroyed, so a borrow in the next seconds reuses it;
 ///   after `parkSeconds` it is destroyed while the pool is over its size. Memory pressure
 ///   (`onMemoryPressure`) destroys idle players and the story's previous-page hold.
-/// - Bookkeeping is bounded by the live players (N8), plus eviction observers, waiters and the
-///   playheads of evicted keys while their surface is mounted.
+/// - Bookkeeping is bounded by the live players (N8), plus eviction observers, waiters and at most
+///   `keptPlayheadLimit` playheads of taken keys.
 ///
 /// All calls run on the main thread.
 public final class VideoPlayerPool: @unchecked Sendable {
@@ -113,8 +101,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
         var seq: UInt64
         /// One rank per current hold.
         var holds: [PoolPriority]
-        /// Where the player resumes after its idle item was let go, or after Stage 1 took the
-        /// key's last player; taken once by `takeResumeMs`.
+        /// Where the player resumes after its idle item was let go, or after a decoder-busy
+        /// replacement took the key's last player; taken once by `takeResumeMs`.
         var resumeMs: Int64? = nil
         /// The highest rank among the current holds.
         /// No hold: a Stage-2 rank, so it never counts as a story page.
@@ -152,11 +140,13 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// how long any player given back keeps its item before letting it go.
     public static let parkSeconds: TimeInterval = 8
 
+    /// The most playheads of taken keys kept at once, the oldest dropped first (N8).
+    public static let keptPlayheadLimit = 8
+
     public let maxPlayers: Int
-    /// The live-player ceiling in force: holders alive at once, pooled and extra (OD-24).
-    public private(set) var ceiling: Int
-    /// Called when a Stage-2 borrow is refused at the ceiling; the SDK reports it as health.
-    public var onCeilingRefused: (@MainActor () -> Void)?
+    /// Called on every `replaceForDecoderBusy`, with the players alive at that moment (held and
+    /// free) and whether another holder's player was taken; the SDK reports it as health.
+    public var onDecoderBusy: (@MainActor (_ livePlayers: Int, _ replaced: Bool) -> Void)?
     private let clock: () -> TimeInterval
     private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     /// Runs a task on the next main-queue turn: a waiter's `onAvailable`, never inside the call
@@ -173,19 +163,17 @@ public final class VideoPlayerPool: @unchecked Sendable {
     private var free: [FreePlayer] = []
     private var evictionObservers: [String: [UUID: @MainActor () -> Void]] = [:]
     private var waiters: [Waiter] = []
-    /// Keys a freed slot is held for until they borrow, cancel, or Stage 1 takes the slot.
+    /// Keys woken from the (unused) queue until they borrow or cancel.
     private var reserved: [String] = []
-    /// The playhead of a key whose player the pool took (decision 2a), for that key's next borrow
-    /// of the same URL while it waits. Dropped at that key's next borrow or when it stops waiting.
-    /// At most `ceiling` entries, the oldest dropped first (N8): a key that never waits keeps its
-    /// entry until it borrows again.
+    /// The playhead of a key whose player a decoder-busy replacement took (decision 2a), for that
+    /// key's next borrow of the same URL. Dropped at that key's next borrow. At most
+    /// `keptPlayheadLimit` entries, the oldest dropped first (N8).
     private var evictedResume: [String: (url: URL, ms: Int64, at: UInt64)] = [:]
     private var seq: UInt64 = 0
 
     public init(
         maxPlayers: Int = maxPoolPlayers(deviceClass: deviceClassFor(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)),
-        ceiling: Int? = nil,
-        onCeilingRefused: (@MainActor () -> Void)? = nil,
+        onDecoderBusy: (@MainActor (_ livePlayers: Int, _ replaced: Bool) -> Void)? = nil,
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, task in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { task() } }
@@ -202,8 +190,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         log: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.maxPlayers = max(1, maxPlayers)
-        self.ceiling = max(self.maxPlayers, ceiling ?? livePlayerCeiling(poolSize: self.maxPlayers))
-        self.onCeilingRefused = onCeilingRefused
+        self.onDecoderBusy = onDecoderBusy
         self.clock = clock
         self.schedule = schedule
         self.post = post
@@ -213,10 +200,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
         self.log = log
     }
 
-    /// One hold on the player for `key`, or nil when refused (Stage 2 at the ceiling, which is
-    /// reported through `onCeilingRefused`). The caller shows its still on nil, and `wait`s.
+    /// One hold on the player for `key`. Never refused: there is no live-player ceiling.
     @MainActor
-    public func borrow(key: String, url: URL, priority: PoolPriority) -> DigiaVideoPlayer? {
+    public func borrow(key: String, url: URL, priority: PoolPriority) -> DigiaVideoPlayer {
         seq &+= 1
         if var existing = holders[key] {
             let repointed = existing.url != url
@@ -237,28 +223,10 @@ public final class VideoPlayerPool: @unchecked Sendable {
             if repointed { notifyEvicted(key) }
             return existing.player
         }
-        var victim: String?
-        if !priority.isStage1, holders.count + reserved.filter({ $0 != key }).count >= ceiling {
-            // Stage 2 at the ceiling, counting the slots reserved for waiters: refused.
-            onCeilingRefused?()
-            return nil
-        } else if priority.isStage1, free.isEmpty, holders.count >= ceiling {
-            // Stage 1 is never refused (OD-24): it takes the player of the least recently borrowed
-            // holder with no Stage-1 hold. With none, it goes one over the ceiling.
-            victim = leastRecentStageTwo()
-        }
-        if let victim, let taken = holders.removeValue(forKey: victim) { take(taken, of: victim) }
-        // The victim is told once the borrower holds its slot, so a `wait` it starts sees the
-        // pool as it is.
-        defer {
-            leaveQueue(key)
-            if priority.isStage1 { lapseReservations() }
-            if let victim { notifyEvicted(victim) }
-        }
-        // Where the pool left this key's last player, if it took it (decision 2a). Only a showing
-        // that waits resumes there; otherwise the surface's own start wins (OD-22) (R3-01).
-        let waits = waiters.contains { $0.key == key }
-        let evictedMs = evictedResume.removeValue(forKey: key).flatMap { waits && $0.url == url ? $0.ms : nil }
+        defer { leaveQueue(key) }
+        // Where a replacement left this key's last player (decision 2a); the surface's own start
+        // still wins over it (OD-22).
+        let evictedMs = evictedResume.removeValue(forKey: key).flatMap { $0.url == url ? $0.ms : nil }
         // Prefer the free player that last played this key and URL, so it resumes.
         let match = free.lastIndex { $0.key == key && $0.url == url } ?? (free.isEmpty ? nil : free.count - 1)
         if let match {
@@ -307,8 +275,30 @@ public final class VideoPlayerPool: @unchecked Sendable {
         wakeWaiters()
     }
 
+    /// `key`'s player failed because no decoder is free (`VideoFailure.decoderBusy`). With
+    /// `replace`, takes another holder's player to free its decoder: the least recently borrowed
+    /// paused holder first, else the least recently borrowed playing one; never `key` itself, and
+    /// never a holder with a Stage-1 hold when `priority` is Stage 2. The holder taken is told
+    /// (its eviction observers) and its playhead kept. `key`'s player then gets a new item of its
+    /// URL and is returned. Nil when `replace` is false, `key` is not held, or there is nothing to
+    /// take: the caller shows its still and gives its hold back. Reported through `onDecoderBusy`.
+    @MainActor
+    public func replaceForDecoderBusy(key: String, priority: PoolPriority, replace: Bool = true) -> DigiaVideoPlayer? {
+        let victim = replace && holders[key] != nil ? decoderBusyVictim(for: key, stage1: priority.isStage1) : nil
+        onDecoderBusy?(livePlayerCount, victim != nil)
+        guard let victim, let taken = holders.removeValue(forKey: victim), var holder = holders[key] else { return nil }
+        take(taken, of: victim)
+        log("Video player taken for a decoder-busy video (key=\(key), from=\(victim))")
+        replaceItem(of: holder.player.avPlayer, with: makeItem(holder.url))
+        seq &+= 1
+        holder.seq = seq
+        holders[key] = holder
+        notifyEvicted(victim)
+        return holder.player
+    }
+
     /// Where `key`'s player should start because its idle item was let go and a new one made, or
-    /// because Stage 1 took the key's last player, in ms; nil otherwise. Taken once: the first surface to open the player resumes it.
+    /// because a replacement took the key's last player, in ms; nil otherwise. Taken once: the first surface to open the player resumes it.
     @MainActor
     public func takeResumeMs(for key: String, player: DigiaVideoPlayer) -> Int64? {
         guard var holder = holders[key], holder.player === player, let resumeMs = holder.resumeMs else { return nil }
@@ -402,14 +392,13 @@ public final class VideoPlayerPool: @unchecked Sendable {
         evictedResume.removeAll()
     }
 
-    /// Queues a refused or evicted Stage-2 surface for the next free slot. `onAvailable` runs on a
-    /// later main-queue turn when a slot is reserved for it; the surface then borrows again. It
-    /// stays queued, with its place, until a borrow of `key` succeeds or it calls `cancelWait`.
+    /// Queues a surface for a player (kept, unused since 2026-11-13). `onAvailable` runs on a later
+    /// main-queue turn once `key` is not held; the surface then borrows again. It stays queued,
+    /// with its place, until a borrow of `key` succeeds or it calls `cancelWait`.
     @MainActor
     public func wait(
         key: String, url: URL, priority: PoolPriority, wantsPlay: Bool, onAvailable: @escaping @MainActor () -> Void
     ) -> UUID {
-        assert(!priority.isStage1, "Stage 1 is never refused, so it never waits")
         seq &+= 1
         let token = UUID()
         waiters.append(Waiter(token: token, key: key, url: url, seq: seq, wantsPlay: wantsPlay, onAvailable: onAvailable))
@@ -452,7 +441,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             + evictedResume.count
     }
 
-    /// Playheads kept for keys Stage 1 took (decision 2a).
+    /// Playheads kept for keys a replacement took (decision 2a).
     @MainActor var keptPlayheadCount: Int { evictedResume.count }
 
     // MARK: - Private
@@ -470,12 +459,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
         waiters.sorted { ($0.wantsPlay ? 0 : 1, $0.seq) < ($1.wantsPlay ? 0 : 1, $1.seq) }
     }
 
-    /// Reserves each free slot for the first waiter not yet served and runs its `onAvailable` on
-    /// the next turn: one waiter per slot. A waiter whose key is held (re-pointed away, N5) waits
-    /// for that key to be let go, so two URLs never take turns re-pointing it.
+    /// Wakes every waiter not yet served on the next turn. A waiter whose key is held (re-pointed
+    /// away, N5) waits for that key to be let go, so two URLs never take turns re-pointing it.
     @MainActor
     private func wakeWaiters() {
-        for waiter in queue() where holders.count + reserved.count < ceiling {
+        for waiter in queue() {
             guard holders[waiter.key] == nil, !reserved.contains(waiter.key) else { continue }
             reserved.append(waiter.key)
             log("Video player handed to a waiting video (key=\(waiter.key), url=\(waiter.url.lastPathComponent))")
@@ -495,26 +483,17 @@ public final class VideoPlayerPool: @unchecked Sendable {
         reserved.removeAll { $0 == key }
     }
 
-    /// Stage 1 ignores reservations: those it overran lapse, the reserved waiter last in queue
-    /// order first (the same rule on every core). The woken waiter's borrow is then refused and it
-    /// keeps its place.
+    /// The holder a decoder-busy `key` takes: paused before playing, least recently borrowed
+    /// within each; never `key`, and no holder with a Stage-1 hold for a Stage-2 borrower.
     @MainActor
-    private func lapseReservations() {
-        while !reserved.isEmpty, holders.count + reserved.count > ceiling {
-            let order = queue().map(\.key)
-            let last = reserved.max { (order.firstIndex(of: $0) ?? .max) < (order.firstIndex(of: $1) ?? .max) }
-            reserved.removeAll { $0 == last }
-        }
-    }
-
-    /// The least recently borrowed holder with no Stage-1 hold, playing or paused.
-    private func leastRecentStageTwo() -> String? {
-        holders.filter { $0.value.holds.allSatisfy { !$0.isStage1 } }
-            .min(by: { $0.value.seq < $1.value.seq })?.key
+    private func decoderBusyVictim(for key: String, stage1: Bool) -> String? {
+        holders.filter { $0.key != key && (stage1 || $0.value.holds.allSatisfy { !$0.isStage1 }) }
+            .min { ($0.value.player.avPlayer.rate == 0 ? 0 : 1, $0.value.seq) < ($1.value.player.avPlayer.rate == 0 ? 0 : 1, $1.value.seq) }?
+            .key
     }
 
     /// Memory pressure's eviction: keeps no playhead, since a story page always restarts (owner,
-    /// R4-02); a kept entry would only push a waiting video's out of the capped map.
+    /// R4-02); a kept entry would only push a taken video's out of the capped map.
     @MainActor
     private func evict(key: String) {
         guard let holder = holders.removeValue(forKey: key) else { return }
@@ -531,7 +510,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         if !Self.isFinished(holder.player.avPlayer), playhead.isNumeric, playhead.seconds > 0 {
             seq &+= 1
             evictedResume[key] = (holder.url, Int64(playhead.seconds * 1_000), seq)
-            if evictedResume.count > ceiling, let oldest = evictedResume.min(by: { $0.value.at < $1.value.at })?.key {
+            if evictedResume.count > Self.keptPlayheadLimit, let oldest = evictedResume.min(by: { $0.value.at < $1.value.at })?.key {
                 evictedResume[oldest] = nil
             }
         } else {

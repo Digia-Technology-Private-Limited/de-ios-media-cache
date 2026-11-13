@@ -12,6 +12,9 @@ public enum VideoFailure: Equatable, Sendable {
     case decode
     /// Anything else: a network or server fault, which is not reported.
     case network
+    /// No hardware decoder is free, or the media services were reset: not a content failure. The
+    /// showing replaces another video's player or shows its still, never the failed box.
+    case decoderBusy
 }
 
 /// The failure of `item`, with `error` the one AVFoundation reported (the item's own error when
@@ -32,6 +35,10 @@ func videoFailure(error: Error?, errorLogStatus: Int?) -> VideoFailure {
     // AVFoundation -11829 `.fileFailedToParse` over an OSStatus -12848. The server codes -11849
     // `.failedToLoadMediaData` and -11850 `.serverIncorrectlyConfigured` stay network faults.
     switch (error as? AVError)?.code {
+    // -11839: no decoder free now; -11819: the media services were reset, which drops every
+    // decoder. Neither says anything about the bytes.
+    case .decoderTemporarilyUnavailable?, .mediaServicesWereReset?:
+        return .decoderBusy
     case .decodeFailed?, .fileFormatNotRecognized?, .fileFailedToParse?, .failedToParse?,
          .undecodableMediaData?, .invalidSourceMedia?:
         return .decode

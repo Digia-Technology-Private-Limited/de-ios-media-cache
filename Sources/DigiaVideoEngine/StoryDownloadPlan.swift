@@ -249,7 +249,7 @@ public let storyFirstBytes = 512 * 1_024
 /// their players); a changed rank takes the new hold before letting go of the old one, so the
 /// player is never freed in between. Neighbour players wait paused and muted, keeping their
 /// playhead, so swiping back resumes (N9). Warms the plan no longer names are cancelled; bytes
-/// already on disk stay. A refused borrow holds nothing: the page shows its still.
+/// already on disk stay.
 @MainActor
 public final class StoryPlanDriver {
     private struct Held {
@@ -332,8 +332,8 @@ public final class StoryPlanDriver {
                 if want.priority != .viewerPage { prepareNeighbour(current.player) }
                 continue
             }
-            guard let url = mediaUsableURL(urlOf(want.index)),
-                  let player = pool.borrow(key: key, url: url, priority: want.priority) else { continue }
+            guard let url = mediaUsableURL(urlOf(want.index)) else { continue }
+            let player = pool.borrow(key: key, url: url, priority: want.priority)
             // The new hold first, so the player is never freed in between.
             if let current { pool.giveBack(key: current.key, player: current.player, priority: current.priority) }
             held[want.index] = Held(key: key, player: player, priority: want.priority)
