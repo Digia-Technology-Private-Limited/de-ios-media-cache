@@ -19,7 +19,8 @@ let package = Package(
         .testTarget(
             name: "DigiaVideoEngineTests",
             dependencies: ["DigiaVideoEngine", "DigiaMediaCache"],
-            path: "Tests/DigiaVideoEngineTests"
+            path: "Tests/DigiaVideoEngineTests",
+            resources: [.copy("Resources/hls")]
         ),
     ]
 )

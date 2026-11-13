@@ -271,6 +271,11 @@ public final class DigiaVideoPlayer {
     /// Playing or waiting to play, as `videoPlayer(_:isPlaying:)` reports it.
     public var isPlaying: Bool { avPlayer.timeControlStatus != .paused }
 
+    // MARK: - Test seams
+
+    /// `.pixelBuffers`: whether the display link is copying frames now.
+    var displayLinkRunning: Bool { displayLink.map { !$0.isPaused } ?? false }
+
     // MARK: - Items
 
     /// The player was given `item` (or let its item go): it is left as a new one and, for an item,
