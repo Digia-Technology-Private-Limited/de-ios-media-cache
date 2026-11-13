@@ -122,8 +122,13 @@ struct DigiaVideoPlayerDeviceTests {
         #expect(try #require(log.firstFramePositionsMs.last) < 3_000, "the first frame is b's, not a's at 6 s")
     }
 
-    // 3b. Guards the layer re-attach in `adopt` and the re-read in `layerBecameReady` (R1-03): a
-    // hosted layer stays ready with a's frame, so without the re-attach b never sends a first frame.
+    // 3b. Guards the `.layer` first-frame re-arm in `resetState` (R1-03, R2-04): b gets its own
+    // first frame, and only once b's item is ready and the layer shows it; a readiness change a's
+    // item made, landing after the re-point, would arrive before either. The item check in
+    // `layerBecameReady` is replayed in `staleLayerReadinessDropped`: here the layer's readiness
+    // drops at the re-point, so the re-read of `isReadyForDisplay` already stops a stale hop. The
+    // re-attach in `adopt` is kept for older iOS; on iOS 26.5 the layer starts its readiness over
+    // for the new item without it, so this test cannot show it.
     @Test("layer: a re-pointed player sends b's own first frame")
     func repointLayer() async throws {
         let rig = try await DeviceRig.make()
@@ -132,6 +137,7 @@ struct DigiaVideoPlayerDeviceTests {
         defer { player.release() }
         let log = EventLog(player)
         let layer = player.makeLayer()
+        let state = FirstFrameState(player, layer: layer)
         let window = hostLayer(layer)
         defer { window.isHidden = true }
         player.replace(item: rig.item(rig.movieURL("a.mp4")))
@@ -144,7 +150,38 @@ struct DigiaVideoPlayerDeviceTests {
 
         #expect(await waitForPlayback { log.firstFrames.count == 2 })
         #expect(log.events.lastIndex { if case .firstFrame = $0 { true } else { false } }! > resetAt)
-        #expect(layer.isReadyForDisplay)
+        #expect(state.atFirstFrame.last == .init(itemReady: true, layerReady: true),
+                "b's first frame came before b's item was ready or the layer showed it")
+    }
+
+    // 3c. Guards the per-output `sent` flag in `sendLayerFirstFrame` (R1-02): a second layer on
+    // the same item (a remount or a joined view) gets its own first frame, and attaching a layer
+    // already attached sends nothing new.
+    @Test("layer: a second layer on the same item gets its own first frame, once")
+    func secondLayerSameItem() async throws {
+        let rig = try await DeviceRig.make()
+        defer { rig.end() }
+        let player = player(.layer)
+        defer { player.release() }
+        let log = EventLog(player)
+        let first = player.makeLayer()
+        let firstWindow = hostLayer(first)
+        defer { firstWindow.isHidden = true }
+        player.replace(item: rig.item(rig.movieURL()))
+        #expect(await waitForPlayback { log.firstFrames.count == 1 })
+
+        let second = AVPlayerLayer()
+        player.attach(layer: second)
+        let secondWindow = hostLayer(second)
+        defer { secondWindow.isHidden = true }
+        #expect(await waitForPlayback { log.firstFrames.count == 2 })
+        #expect(second.isReadyForDisplay)
+
+        player.attach(layer: first)
+        player.attach(layer: second)
+        _ = await waitForPlayback(timeout: 1) { log.firstFrames.count > 2 }
+        #expect(log.firstFrames.count == 2, "re-attaching the same layers repeats nothing")
+        #expect(log.events.filter { if case .reset = $0 { true } else { false } }.count == 1)
     }
 
     // 4. Guards the pause in `displayLinkFired` and the restarts in `applyPlayState` and `seek`.
@@ -403,5 +440,26 @@ struct DigiaVideoPlayerDeviceTests {
         #expect(await waitForPlayback {
             rig.origin.requests(for: stories[2].path.dropFirst().description) > 0
         }, "the page after next is warmed")
+    }
+}
+
+/// What was true when each first frame arrived.
+@MainActor
+private final class FirstFrameState: DigiaVideoPlayerObserver {
+    struct Snapshot: Equatable {
+        let itemReady: Bool
+        let layerReady: Bool
+    }
+
+    private(set) var atFirstFrame: [Snapshot] = []
+    private let layer: AVPlayerLayer
+
+    init(_ player: DigiaVideoPlayer, layer: AVPlayerLayer) {
+        self.layer = layer
+        player.add(observer: self)
+    }
+
+    func videoPlayer(_ player: DigiaVideoPlayer, firstFrameWidth width: Double, height: Double, rotation: Int, durationMs: Int64?) {
+        atFirstFrame.append(.init(itemReady: player.avPlayer.currentItem?.status == .readyToPlay, layerReady: layer.isReadyForDisplay))
     }
 }

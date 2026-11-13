@@ -203,6 +203,25 @@ struct VideoPlayerPoolTests {
         #expect(first.resets == 0)
     }
 
+    // Guards `owner` surviving `removeAllObservers()` in `giveBack`, and its clearing in `release()`
+    // (R2-01): a drawer that lives as long as its player is told about a re-point made while nobody
+    // holds it.
+    @Test("the owner gets the reset of a re-point made after the last give-back, until release")
+    func ownerOutlivesGiveBack() throws {
+        let pool = pool(size: 1)
+        let player = try #require(pool.borrow(key: "a", url: url("a"), priority: .onScreen))
+        let owner = ResetCounter()
+        player.owner = owner
+        pool.giveBack(key: "a", player: player, priority: .onScreen)
+
+        let next = try #require(pool.borrow(key: "b", url: url("b"), priority: .onScreen))
+        #expect(next === player)
+        #expect(owner.resets == 1)
+
+        player.release()
+        #expect(player.owner == nil)
+    }
+
     // Guards `parked` and `scheduleTrim` in `giveBack`, and the age check and reschedule in `trimParked`
     // (OD-24): an extra given back is kept, not destroyed; each is destroyed once it has been parked
     // 8 s, oldest first, and a younger one waits for its own 8 s.

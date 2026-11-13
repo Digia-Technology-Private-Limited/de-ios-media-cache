@@ -6,7 +6,10 @@ import QuartzCore
 /// the item the player has now: a late event from an item it let go is dropped.
 @MainActor
 public protocol DigiaVideoPlayerObserver: AnyObject {
-    /// The item's first frame can be drawn. Sent once per item, and again after a reset.
+    /// The item's first frame can be drawn. Sent once per item per output, and again after a
+    /// reset: each layer attached in `.layer` (and each view reported through
+    /// `noteReadyForDisplay(of:item:)`) sends its own when it shows its first pixels, so a
+    /// remounted or joined view gets one on the same item. `.pixelBuffers` has one output.
     ///
     /// - `.layer`: the layer draws the frame turned already, so `width` and `height` are the
     ///   displayed size and `rotation` is 0.
@@ -65,10 +68,16 @@ public final class DigiaVideoPlayer {
     private let frames = FrameBox()
     private var videoOutput: AVPlayerItemVideoOutput?
     private var displayLink: CADisplayLink?
-    private var layers: [WeakLayer] = []
+    /// The `.layer` outputs (attached layers and reported views), each with its own first frame.
+    private var outputs: [OutputEntry] = []
     /// Held weakly: several holders can observe one player at once (a floater and its joined
     /// view).
     private var observers: [WeakObserver] = []
+    /// Gets this player's events for as long as the player lives: unlike an observer, the pool's
+    /// last give-back does not remove it, only `release()` does. For a drawer that lives as long as
+    /// its player (the Flutter texture), so a re-point made while nobody holds the player still
+    /// reaches it as a reset. Weak.
+    public weak var owner: DigiaVideoPlayerObserver?
     private var observations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
@@ -122,14 +131,17 @@ public final class DigiaVideoPlayer {
     }
 
     /// The pool calls it when the last hold lets go, so a holder that gave the player back never
-    /// gets the next holder's events.
-    public func removeAllObservers() {
+    /// gets the next holder's events. The `owner` stays.
+    func removeAllObservers() {
         observers.removeAll()
     }
 
-    /// Calls `body` for each observer, on a copy, so an observer may add or remove inside it.
+    /// Calls `body` for each observer and the owner, on a copy, so an observer may add or remove
+    /// inside it. An owner also added as an observer is called once.
     private func notify(_ body: (DigiaVideoPlayerObserver) -> Void) {
-        for observer in observers.compactMap(\.value) { body(observer) }
+        var targets = observers.compactMap(\.value)
+        if let owner, !targets.contains(where: { $0 === owner }) { targets.append(owner) }
+        for observer in targets { body(observer) }
     }
 
     // MARK: - Commands
@@ -200,29 +212,60 @@ public final class DigiaVideoPlayer {
         if wantsPlay, ready { avPlayer.rate = speed }
     }
 
-    /// A layer drawing this player, for `.layer`. Each call makes a new one; the first one ready
-    /// sends the first frame.
+    /// A new layer drawing this player, for `.layer`; see `attach(layer:)`.
     public func makeLayer() -> AVPlayerLayer {
-        let layer = AVPlayerLayer(player: avPlayer)
-        layers.removeAll { $0.layer == nil }
-        layers.append(WeakLayer(layer: layer, observation: layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
-            guard layer.isReadyForDisplay else { return }
-            onMain { [weak self] in
-                self?.layerBecameReady()
-            }
-        }))
-        layerBecameReady()
+        let layer = AVPlayerLayer()
+        attach(layer: layer)
         return layer
     }
 
-    /// A readiness change can hop to main after a re-point: it counts only if a layer is still
-    /// ready, for the item attached now.
-    private func layerBecameReady() {
-        guard let item = attachedItem, layers.contains(where: { entry in
-            guard let layer = entry.layer else { return false }
-            return layer.isReadyForDisplay && layer.player?.currentItem === item
-        }) else { return }
-        sendLayerFirstFrame()
+    /// Draws this player in `layer` (for example a view's own backing layer, which animates with
+    /// the view), for `.layer`. The layer is held weakly; it sends its own first frame once per
+    /// item when it becomes ready for display. Attaching a layer already attached sends nothing new.
+    /// A layer later given another player is left alone.
+    public func attach(layer: AVPlayerLayer) {
+        guard !released else { return }
+        if layer.player !== avPlayer { layer.player = avPlayer }
+        outputs.removeAll { $0.object == nil }
+        guard !outputs.contains(where: { $0.object === layer }) else { return }
+        let id = ObjectIdentifier(layer)
+        let entry = OutputEntry(object: layer)
+        entry.observation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            // The item the layer was ready for, read now: the hop to main can land after a
+            // re-point, and a readiness change for the old item must not count for the new one.
+            let itemID = layer.player?.currentItem.map(ObjectIdentifier.init)
+            onMain { [weak self] in
+                self?.layerBecameReady(id, itemID: itemID)
+            }
+        }
+        outputs.append(entry)
+        layerBecameReady(id, itemID: avPlayer.currentItem.map(ObjectIdentifier.init))
+    }
+
+    /// Counts a readiness change of the layer `id` only if it was for the item attached now, and
+    /// the layer still draws this player and is still ready. Internal for a test.
+    func layerBecameReady(_ id: ObjectIdentifier, itemID: ObjectIdentifier?) {
+        guard let item = attachedItem, itemID == ObjectIdentifier(item), avPlayer.currentItem === item,
+              let entry = outputs.first(where: { $0.object.map(ObjectIdentifier.init) == id }),
+              let layer = entry.object as? AVPlayerLayer,
+              layer.player === avPlayer, layer.isReadyForDisplay else { return }
+        sendLayerFirstFrame(for: entry)
+    }
+
+    /// `.layer`: a view that draws this player by itself (the native controls'
+    /// `AVPlayerViewController`) shows `item`'s first pixels. It sends that view's own first frame,
+    /// once per item; a report for an item the player no longer has is dropped. `view` is held
+    /// weakly.
+    public func noteReadyForDisplay(of view: AnyObject, item: AVPlayerItem?) {
+        guard !released, let item, item === attachedItem, item === avPlayer.currentItem else { return }
+        outputs.removeAll { $0.object == nil }
+        let entry = outputs.first { $0.object === view } ?? {
+            let entry = OutputEntry(object: view)
+            outputs.append(entry)
+            return entry
+        }()
+        sendLayerFirstFrame(for: entry)
     }
 
     /// `.pixelBuffers`: the last frame copied, or nil before the first. Any thread.
@@ -243,11 +286,12 @@ public final class DigiaVideoPlayer {
         displayLink = nil
         itemObservation = nil
         detachItem()
-        layers.removeAll()
+        outputs.removeAll()
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         onNewFrame = nil
         observers.removeAll()
+        owner = nil
     }
 
     // MARK: - Reads
@@ -290,7 +334,9 @@ public final class DigiaVideoPlayer {
         observe(item)
         // A layer stays ready with the old item's frame: re-attaching the player starts its
         // readiness over, so the new item gets its own first frame (the core did this per item).
-        for layer in layers.compactMap(\.layer) {
+        // Kept for older iOS: on iOS 26.5 the layer starts over by itself, so no test shows it.
+        // A layer since given another player is left alone.
+        for layer in outputs.compactMap({ $0.object as? AVPlayerLayer }) where layer.player === avPlayer {
             layer.player = nil
             layer.player = avPlayer
         }
@@ -312,6 +358,7 @@ public final class DigiaVideoPlayer {
         rotationKnown = false
         bufferSeen = false
         firstFrameSent = false
+        for entry in outputs { entry.sent = false }
         waitingForFrame = false
         frames.set(nil)
     }
@@ -507,9 +554,10 @@ public final class DigiaVideoPlayer {
         }
     }
 
-    /// `.layer`: once a layer is ready for display.
-    private func sendLayerFirstFrame() {
-        guard output == .layer, !firstFrameSent, let item = attachedItem else { return }
+    /// `.layer`: once per item for each output, when it is ready for display.
+    private func sendLayerFirstFrame(for entry: OutputEntry) {
+        guard output == .layer, !entry.sent, let item = attachedItem else { return }
+        entry.sent = true
         firstFrameSent = true
         let size = item.presentationSize
         let durationMs = Self.millis(item.duration)
@@ -549,9 +597,16 @@ private struct WeakObserver {
     weak var value: DigiaVideoPlayerObserver?
 }
 
-private struct WeakLayer {
-    weak var layer: AVPlayerLayer?
-    let observation: NSKeyValueObservation
+/// A `.layer` output: an attached layer (with its readiness observation) or a reported view.
+private final class OutputEntry {
+    weak var object: AnyObject?
+    var observation: NSKeyValueObservation?
+    /// Its first frame was sent for the item attached now.
+    var sent = false
+
+    init(object: AnyObject) {
+        self.object = object
+    }
 }
 
 /// `CADisplayLink` retains its target; this weak proxy breaks the cycle.

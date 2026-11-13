@@ -187,4 +187,66 @@ struct DigiaVideoPlayerTests {
         #expect(second.resets.count == 2)
         player.release()
     }
+
+    // Guards the per-view `sent` flag and the item check in `noteReadyForDisplay(of:item:)`
+    // (R1-02): each reported view sends its own first frame once per item, and a report for an
+    // item the player let go is dropped.
+    @Test("a reported view sends its own first frame once per item; a stale item's is dropped")
+    func reportedViewFirstFrame() {
+        let player = DigiaVideoPlayer()
+        let recorder = Recorder()
+        player.add(observer: recorder)
+        let a = item("a", status: .unknown)
+        player.replace(item: a)
+        let controls = NSObject()
+        let joined = NSObject()
+
+        player.noteReadyForDisplay(of: controls, item: a)
+        player.noteReadyForDisplay(of: controls, item: a)
+        #expect(recorder.firstFrames.count == 1)
+        player.noteReadyForDisplay(of: joined, item: a)
+        #expect(recorder.firstFrames.count == 2)
+
+        let b = item("b", status: .unknown)
+        player.replace(item: b)
+        player.noteReadyForDisplay(of: controls, item: a)
+        #expect(recorder.firstFrames.count == 2, "a's late readiness is not b's first frame")
+        player.noteReadyForDisplay(of: controls, item: b)
+        #expect(recorder.firstFrames.count == 3)
+        player.release()
+    }
+
+    /// Ready for display when the test says, so a readiness hop can be replayed without real
+    /// frames.
+    private final class ReadyLayer: AVPlayerLayer {
+        var ready = true
+        override var isReadyForDisplay: Bool { ready }
+    }
+
+    // Guards the item check in `layerBecameReady` (R2-04): a readiness change read for the old
+    // item, hopping to main after the re-point while the layer is still ready, is not the new
+    // item's first frame. On device the re-attach in `adopt` usually hides this, so it is replayed
+    // here.
+    @Test("a layer readiness change read for the old item is dropped after a re-point")
+    func staleLayerReadinessDropped() {
+        let player = DigiaVideoPlayer()
+        let recorder = Recorder()
+        player.add(observer: recorder)
+        let a = item("a", status: .unknown)
+        player.replace(item: a)
+        let layer = ReadyLayer()
+        player.attach(layer: layer)
+        #expect(recorder.firstFrames.count == 1)
+
+        // Not ready while re-pointed, so the re-attach's own readiness change counts nothing.
+        layer.ready = false
+        let b = item("b", status: .unknown)
+        player.replace(item: b)
+        layer.ready = true
+        player.layerBecameReady(ObjectIdentifier(layer), itemID: ObjectIdentifier(a))
+        #expect(recorder.firstFrames.count == 1, "a's readiness is not b's first frame")
+        player.layerBecameReady(ObjectIdentifier(layer), itemID: ObjectIdentifier(b))
+        #expect(recorder.firstFrames.count == 2)
+        player.release()
+    }
 }
