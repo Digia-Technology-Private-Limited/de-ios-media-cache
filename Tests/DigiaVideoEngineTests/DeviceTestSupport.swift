@@ -39,10 +39,13 @@ final class LocalOrigin: @unchecked Sendable {
                 switch state {
                 case .ready:
                     guard started.claim() else { return }
-                    if let self { self.lock.withLock { self.port = self.listener.port?.rawValue ?? 0 } }
+                    if let self {
+                        self.lock.withLock { self.port = self.listener.port?.rawValue ?? 0 }
+                        self.log("listening")
+                    }
                     continuation.resume()
                 case let .failed(error):
-                    guard started.claim() else { return }
+                    guard started.claim() else { self?.log("listener failed: \(error)"); return }
                     continuation.resume(throwing: error)
                 default:
                     break
@@ -84,7 +87,12 @@ final class LocalOrigin: @unchecked Sendable {
             var buffer = buffer
             if let data { buffer.append(data) }
             guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
-                if done || error != nil { connection.cancel() } else { self.receive(connection, buffer: buffer) }
+                if done || error != nil {
+                    self.log("dropped before a full request (\(buffer.count) bytes, done \(done), error \(String(describing: error)))")
+                    connection.cancel()
+                } else {
+                    self.receive(connection, buffer: buffer)
+                }
                 return
             }
             let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
@@ -122,6 +130,7 @@ final class LocalOrigin: @unchecked Sendable {
         case nil:
             break
         }
+        if status == 404 { log("404 \(lines.first ?? "")") }
         headers["Content-Length"] = "\(body.count)"
         headers["Connection"] = "close"
         var text = "HTTP/1.1 \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))\r\n"
@@ -129,9 +138,15 @@ final class LocalOrigin: @unchecked Sendable {
         text += "\r\n"
         var out = Data(text.utf8)
         if !isHead { out.append(body) }
-        connection.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+        connection.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+            if let error { self?.log("send failed for \(lines.first ?? ""): \(error)") }
             connection.cancel()
         })
+    }
+
+    /// R3-03: the port and what went wrong, so a device-test timeout can be traced to its origin.
+    private func log(_ message: String) {
+        print("[LocalOrigin :\(lock.withLock { port })] \(message)")
     }
 
     /// The satisfiable slice of a `bytes=a-b` or `bytes=a-` header, nil without one.
