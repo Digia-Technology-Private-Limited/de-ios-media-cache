@@ -90,6 +90,96 @@ extension EngineTests {
             other.close()
         }
 
+        // Guards `!replacedThisGrant` in `decoderBusy`: one replacement per grant; a second busy
+        // shows the still and takes nobody else's player.
+        @Test("rule 2: a second decoder busy in one grant shows the still and takes no second player")
+        func secondBusyShowsStill() throws {
+            let pool = pool(size: 4)
+            var reports: [Bool] = []
+            pool.onDecoderBusy = { reports.append($1) }
+            let a = showing(pool), c = showing(pool)
+            a.show(VideoShowingSpec(url: url(0), key: "a", autoplay: false))
+            c.show(VideoShowingSpec(url: url(2), key: "c", autoplay: false))
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: url(1), key: "b"))
+            let player = try #require(video.player)
+
+            video.videoPlayer(player, didFail: .decoderBusy, error: nil)
+            #expect(video.player === player)
+            #expect(pool.heldKeys.count == 2, "one victim taken")
+
+            video.videoPlayer(player, didFail: .decoderBusy, error: nil)
+            #expect(video.player == nil)
+            #expect(video.state == .pending)
+            #expect(pool.heldKeys.count == 1, "the second busy took nobody: b's hold went back, one of a/c remains")
+            #expect(reports == [true, false])
+            video.close(); a.close(); c.close()
+        }
+
+        // Guards the `taken ?? lost ?? spec.startMs` order in `attemptBorrow` for Stage 2: a taken video
+        // with an authored start resumes at its kept playhead, a story page restarts at its own start.
+        @Test("rule 5: a taken Stage-2 video resumes at its kept playhead over its startMs; a story page restarts", .enabled(if: testkitAvailable, testkitSkipReason))
+        func takenKeptPlayheadBeatsStartMs() async throws {
+            let pool = pool(size: 2)
+            let video = showing(pool)
+            let spec = VideoShowingSpec(url: movie, key: "a", startMs: 500)
+            video.show(spec)
+            let first = try #require(video.player)
+            #expect(await waitUntilEngine { first.avPlayer.currentTime().seconds >= 2.5 })
+
+            let taker = showing(pool)
+            taker.show(VideoShowingSpec(url: url(1), key: "b"))
+            let takerPlayer = try #require(taker.player)
+            taker.videoPlayer(takerPlayer, didFail: .decoderBusy, error: nil)
+            #expect(video.player == nil)
+            taker.close()
+
+            video.setPlaying(true)
+            let back = try #require(video.player)
+            #expect(await waitUntilEngine { back.avPlayer.rate != 0 })
+            #expect(back.avPlayer.currentTime().seconds >= 2.4, "kept playhead, not startMs 500")
+            video.close()
+
+            // The same take for a story page: it ignores the kept playhead and starts at its own.
+            let page = showing(pool)
+            let pageSpec = VideoShowingSpec(url: movie, key: "p", priority: .viewerPage, startMs: 500)
+            page.show(pageSpec)
+            let pagePlayer = try #require(page.player)
+            #expect(await waitUntilEngine { pagePlayer.avPlayer.currentTime().seconds >= 2.5 })
+            let other = showing(pool)
+            other.show(VideoShowingSpec(url: url(3), key: "q", priority: .viewerPage))
+            let otherPlayer = try #require(other.player)
+            other.videoPlayer(otherPlayer, didFail: .decoderBusy, error: nil)
+            #expect(page.player == nil)
+            other.close()
+            page.setPlaying(true)
+            let pageBack = try #require(page.player)
+            #expect(await waitUntilEngine { pageBack.avPlayer.rate != 0 })
+            #expect(pageBack.avPlayer.currentTime().seconds < 2.0, "a story page restarts at its startMs")
+            page.close()
+        }
+
+        // Guards `pool.reportDecoderBusy` and `onGiveUp` on the reclaim path in `decoderBusy`.
+        @Test("rule 2: a reclaim reports decoder busy with replaced false and fires onGiveUp", .enabled(if: testkitAvailable, testkitSkipReason))
+        func reclaimReportsAndGivesUp() async throws {
+            let pool = pool(size: 3)
+            var reports: [(Int, Bool)] = []
+            pool.onDecoderBusy = { reports.append(($0, $1)) }
+            let video = showing(pool)
+            var gaveUp = 0
+            video.onGiveUp = { gaveUp += 1 }
+            video.show(VideoShowingSpec(url: movie, key: "b"))
+            let player = try #require(video.player)
+            #expect(await waitUntilEngine { player.avPlayer.currentTime().seconds >= 1 })
+
+            video.videoPlayer(player, didFail: .decoderBusy, error: nil)
+
+            #expect(video.player == nil)
+            #expect(reports.count == 1 && reports[0].1 == false && reports[0].0 == 1)
+            #expect(gaveUp == 1)
+            video.close()
+        }
+
         // Guards `!itemWasReady` in `decoderBusy`: the OS reclaiming a ready video's decoder takes
         // nobody's player; the still shows, and a tap borrows again at the kept playhead (`lostAtMs`).
         @Test("rule 4: a reclaimed decoder shows the still, replaces nobody, and a tap resumes at the playhead", .enabled(if: testkitAvailable, testkitSkipReason))
@@ -146,7 +236,7 @@ extension EngineTests {
             video.close()
         }
 
-        // Guards `spec.startMs ?? pool.takeResumeMs(...)` and the `seekPending` hold in `setPlaying`.
+        // Guards `spec.startMs ?? idle` for a plain remount (no take) and the `seekPending` hold in `setPlaying`.
         @Test("rule 5: startMs wins, and the player starts only once that seek lands", .enabled(if: testkitAvailable, testkitSkipReason))
         func startMsWinsAndHoldsPlay() async throws {
             let pool = pool(size: 1)

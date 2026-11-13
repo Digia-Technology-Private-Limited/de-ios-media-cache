@@ -101,9 +101,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
         var seq: UInt64
         /// One rank per current hold.
         var holds: [PoolPriority]
-        /// Where the player resumes after its idle item was let go, or after a decoder-busy
-        /// replacement took the key's last player; taken once by `takeResumeMs`.
+        /// Where the player resumes after its idle item was let go; taken once by `takeResumeMs`.
         var resumeMs: Int64? = nil
+        /// Where the key's last player was when a replacement took it (decision 2a); taken once by
+        /// `takeKeptMs`. Kept apart from `resumeMs`: a taken playhead beats the surface's own start.
+        var keptMs: Int64? = nil
         /// The highest rank among the current holds.
         /// No hold: a Stage-2 rank, so it never counts as a story page.
         var priority: PoolPriority { holds.min() ?? .onScreen }
@@ -210,6 +212,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             if repointed || Self.hasFailed(existing.player) {
                 existing.url = url
                 existing.resumeMs = nil
+                existing.keptMs = nil
                 replaceItem(of: existing.player.avPlayer, with: makeItem(url))
             }
             if repointed {
@@ -241,11 +244,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
                 reused.player.avPlayer.seek(to: .zero)
             }
             // Otherwise the same key and URL: it resumes where it was (N2).
-            holders[key] = Holder(url: url, player: reused.player, seq: seq, holds: [priority], resumeMs: evictedMs ?? resumeMs)
+            holders[key] = Holder(url: url, player: reused.player, seq: seq, holds: [priority], resumeMs: resumeMs, keptMs: evictedMs)
             return reused.player
         }
         let player = makePlayer(makeItem(url))
-        holders[key] = Holder(url: url, player: player, seq: seq, holds: [priority], resumeMs: evictedMs)
+        holders[key] = Holder(url: url, player: player, seq: seq, holds: [priority], keptMs: evictedMs)
         return player
     }
 
@@ -285,7 +288,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     @MainActor
     public func replaceForDecoderBusy(key: String, priority: PoolPriority, replace: Bool = true) -> DigiaVideoPlayer? {
         let victim = replace && holders[key] != nil ? decoderBusyVictim(for: key, stage1: priority.isStage1) : nil
-        onDecoderBusy?(livePlayerCount, victim != nil)
+        reportDecoderBusy(replaced: victim != nil)
         guard let victim, let taken = holders.removeValue(forKey: victim), var holder = holders[key] else { return nil }
         take(taken, of: victim)
         log("Video player taken for a decoder-busy video (key=\(key), from=\(victim))")
@@ -297,8 +300,25 @@ public final class VideoPlayerPool: @unchecked Sendable {
         return holder.player
     }
 
-    /// Where `key`'s player should start because its idle item was let go and a new one made, or
-    /// because a replacement took the key's last player, in ms; nil otherwise. Taken once: the first surface to open the player resumes it.
+    /// Reports a decoder-busy failure that did not go through `replaceForDecoderBusy` (the OS
+    /// reclaiming a decoder the item was already playing on, or a second busy in one grant).
+    @MainActor
+    public func reportDecoderBusy(replaced: Bool) {
+        onDecoderBusy?(livePlayerCount, replaced)
+    }
+
+    /// Where `key`'s player was when a replacement took it, in ms, once it is borrowed again;
+    /// nil otherwise. Taken once.
+    @MainActor
+    public func takeKeptMs(for key: String, player: DigiaVideoPlayer) -> Int64? {
+        guard var holder = holders[key], holder.player === player, let keptMs = holder.keptMs else { return nil }
+        holder.keptMs = nil
+        holders[key] = holder
+        return keptMs
+    }
+
+    /// Where `key`'s player should start because its idle item was let go and a new one made, in
+    /// ms; nil otherwise. Taken once: the first surface to open the player resumes it.
     @MainActor
     public func takeResumeMs(for key: String, player: DigiaVideoPlayer) -> Int64? {
         guard var holder = holders[key], holder.player === player, let resumeMs = holder.resumeMs else { return nil }

@@ -88,7 +88,8 @@ public enum VideoShowingState: Equatable {
 ///    again: `setPlaying(true)` (a tap, or autoplay turned on) or a new open. The playhead is
 ///    kept (`takeResumeMs`, decision 2a). A plain update with the same spec does not borrow, so
 ///    two videos never take turns taking each other's player.
-/// 5. Start: `startMs` wins over the kept playhead; the player starts once that seek lands.
+/// 5. Start: a Stage-2 video's kept playhead (taken, busy or reclaimed) wins over `startMs`, which
+///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what was playing; `true` resumes only that.
@@ -110,6 +111,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// Played to the end without looping.
     public var onEnded: (() -> Void)?
     public var onFailure: ((VideoShowingFailure) -> Void)?
+    /// A showing that had a player is on its still without one: its player was taken, its decoder
+    /// was busy, or the OS reclaimed it. Matches Android `Listener.onGiveUp`.
+    public var onGiveUp: (() -> Void)?
 
     public static let defaultSpinnerDelay: TimeInterval = 0.4
 
@@ -121,6 +125,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// Where the player was when decoder busy made the showing give it back; the next borrow
     /// resumes there.
     private var lostAtMs: Int64?
+    /// A decoder-busy replacement was already made for the current grant: a second busy shows the
+    /// still instead of taking another player.
+    private var replacedThisGrant = false
     /// The current item reached `readyToPlay`: a decoder-busy failure after that is the OS
     /// reclaiming the decoder, which never replaces.
     private var itemWasReady = false
@@ -258,9 +265,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         player.setVolume(spec.volume)
         player.setMuted(spec.muted)
         player.setLooping(spec.loop)
+        replacedThisGrant = false
         let lost = lostAtMs
         lostAtMs = nil
-        if let start = spec.startMs ?? lost ?? pool.takeResumeMs(for: request.key, player: player) {
+        let taken = pool.takeKeptMs(for: request.key, player: player)
+        let idle = pool.takeResumeMs(for: request.key, player: player)
+        // A story page always restarts: it ignores a kept playhead. A Stage-2 video comes back
+        // where it was taken or stopped, which beats its own start; a plain remount follows it.
+        let resume = spec.priority.isStage1 ? spec.startMs ?? idle : taken ?? lost ?? spec.startMs ?? idle
+        if let start = resume {
             seekPending = true
             pendingStartMs = max(start, 0)
         }
@@ -376,6 +389,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         firstFrameShown = false
         showSpinner = false
         refreshState()
+        onGiveUp?()
     }
 
     /// Decoder busy (rule 2): before the item was ready, replace by the spec's prop; otherwise, or
@@ -386,24 +400,30 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         let playhead: Int64? = !VideoPlayerPool.isFinished(player.avPlayer) && time.isNumeric && time.seconds > 0
             ? Int64(time.seconds * 1_000) : nil
         let resumeAt = pendingStartMs ?? playhead
-        if !itemWasReady,
-           let fresh = pool.replaceForDecoderBusy(key: lease.key, priority: lease.priority, replace: spec.replaceOnDecoderBusy) {
-            // The same player on a new item of the same URL.
-            statusObserver?.invalidate()
-            if let start = resumeAt {
-                seekPending = true
-                pendingStartMs = start
+        var reported = false
+        if !itemWasReady, !replacedThisGrant, spec.replaceOnDecoderBusy {
+            replacedThisGrant = true
+            reported = true
+            if let fresh = pool.replaceForDecoderBusy(key: lease.key, priority: lease.priority, replace: true) {
+                // The same player on a new item of the same URL.
+                statusObserver?.invalidate()
+                if let start = resumeAt {
+                    seekPending = true
+                    pendingStartMs = start
+                }
+                if let item = fresh.avPlayer.currentItem { watch(item) }
+                seekToStartIfReady()
+                setPlaying(wantsPlaying)
+                return
             }
-            if let item = fresh.avPlayer.currentItem { watch(item) }
-            seekToStartIfReady()
-            setPlaying(wantsPlaying)
-            return
         }
+        if !reported { pool.reportDecoderBusy(replaced: false) }
         releaseLease()
         lostAtMs = resumeAt
         firstFrameShown = false
         showSpinner = false
         refreshState()
+        onGiveUp?()
     }
 
     private func fail(_ cause: VideoShowingFailure) {

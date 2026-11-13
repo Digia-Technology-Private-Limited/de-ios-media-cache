@@ -312,7 +312,7 @@ extension EngineTests {
 
             let back = pool.borrow(key: "prev", url: url("v"), priority: .viewerPage)
 
-            #expect(pool.takeResumeMs(for: "prev", player: back) == nil)
+            #expect(pool.takeKeptMs(for: "prev", player: back) == nil)
         }
 
         // Guards `evictedMs` in `borrow` (decision 2a): a video a replacement took resumes at its kept
@@ -326,7 +326,7 @@ extension EngineTests {
 
             let back = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
 
-            #expect(pool.takeResumeMs(for: "a", player: back) == 5_000)
+            #expect(pool.takeKeptMs(for: "a", player: back) == 5_000)
         }
 
         // Guards the `keptPlayheadLimit` cap on `evictedResume` in `take(_:of:)` (N8): kept playheads of keys
@@ -443,7 +443,7 @@ extension EngineTests {
                     let opensDecoder = pool.heldPlayer(for: key) == nil
                     let busy = opensDecoder && pool.heldKeys.count >= capacity
                     var player: DigiaVideoPlayer? = pool.borrow(key: key, url: url, priority: rank)
-                    let resumeMs = player.flatMap { pool.takeResumeMs(for: key, player: $0) }
+                    let resumeMs = player.flatMap { p in [pool.takeKeptMs(for: key, player: p), pool.takeResumeMs(for: key, player: p)].compactMap { $0 }.first }
                     var result = "granted"
                     if busy, let failed = player {
                         // The showing's decoder-busy path: replace by its prop, else give the hold back.

@@ -232,7 +232,7 @@ extension EngineTests {
             #expect(await waitForPlayback { logs.allSatisfy { !$0.firstFrames.isEmpty && $0.newFrames >= 5 } })
         }
 
-        // 7. Guards the playhead kept in `take` and handed back by `takeResumeMs` with a real
+        // 7. Guards the playhead kept in `take` and handed back by `takeKeptMs` with a real
         // player: a decoder-busy replacement takes the holder's player, and the holder resumes where
         // it was when it is shown again.
         @Test("a holder taken by a decoder-busy replacement resumes at its kept playhead")
@@ -256,7 +256,7 @@ extension EngineTests {
             pool.giveBack(key: "story", player: story, priority: .viewerPage)
 
             let back = pool.borrow(key: "rail", url: url, priority: .onScreen)
-            let resumeMs = try #require(pool.takeResumeMs(for: "rail", player: back))
+            let resumeMs = try #require(pool.takeKeptMs(for: "rail", player: back))
             #expect(abs(resumeMs - kept) <= 300)
             back.seek(toMillis: resumeMs)
             let log = EventLog(back)
