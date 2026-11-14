@@ -3,10 +3,10 @@ import Testing
 
 @testable import DigiaVideoEngine
 
-/// The two plan rules no surface can reach. The window shapes, the cold start, the slow network and
-/// images are proved through the viewer in `StoryPageTests` (the pool's ranks and the origin's
-/// byte ranges). `StoryViewer` never passes `rangeSupported: false`, and it clamps its index and
-/// returns on no stories before it plans, so the plan's own guards stay here.
+/// The plan's rules: the window shapes, the cold start, the slow network, images, and the two guards
+/// no surface can reach (`StoryViewer` never passes `rangeSupported: false`, and it clamps its index
+/// and returns on no stories before it plans). The core keeps one test that the viewer carries the
+/// plan out (`StoryPageTests`).
 extension EngineTests {
     @Suite("StoryDownloadPlan", .tags(.media, .unit))
     struct StoryDownloadPlanTests {
@@ -18,6 +18,65 @@ extension EngineTests {
 
         private func wholeFile(_ index: Int) -> StoryDownloadPlan.Action {
             .wholeFile(index: index)
+        }
+
+        /// One window: the stories, where the viewer is, and the plan it must make.
+        struct Shape: CustomTestStringConvertible, Sendable {
+            let name: String
+            let isVideo: [Bool]
+            let current: Int
+            var firstFrameShown = true
+            var slow = false
+            let plan: [StoryDownloadPlan.Action]
+            var testDescription: String { name }
+        }
+
+        static let shapes: [Shape] = [
+            Shape(
+                name: "open at the first story: its player, the next one's, the first bytes two ahead",
+                isVideo: [true, true, true, true], current: 0,
+                plan: [.player(index: 0, priority: .viewerPage), .player(index: 1, priority: .viewerNext), .firstBytes(index: 2)]),
+            Shape(
+                name: "open in the middle: players either side, first bytes two either side",
+                isVideo: Array(repeating: true, count: 5), current: 2,
+                plan: [
+                    .player(index: 2, priority: .viewerPage), .player(index: 3, priority: .viewerNext), .firstBytes(index: 4),
+                    .player(index: 1, priority: .viewerPrev), .firstBytes(index: 0),
+                ]),
+            Shape(
+                name: "open on the second story: the first one behind it, no bytes before it",
+                isVideo: Array(repeating: true, count: 5), current: 1,
+                plan: [
+                    .player(index: 1, priority: .viewerPage), .player(index: 2, priority: .viewerNext), .firstBytes(index: 3),
+                    .player(index: 0, priority: .viewerPrev),
+                ]),
+            Shape(
+                name: "open on the last story: only backward",
+                isVideo: Array(repeating: true, count: 5), current: 4,
+                plan: [.player(index: 4, priority: .viewerPage), .player(index: 3, priority: .viewerPrev), .firstBytes(index: 2)]),
+            Shape(
+                name: "a slow network: the current player and the next story's first bytes only",
+                isVideo: Array(repeating: true, count: 5), current: 2, slow: true,
+                plan: [.player(index: 2, priority: .viewerPage), .firstBytes(index: 3)]),
+            Shape(
+                name: "before the first frame: the story's own player alone",
+                isVideo: Array(repeating: true, count: 4), current: 0, firstFrameShown: false,
+                plan: [.player(index: 0, priority: .viewerPage)]),
+            Shape(
+                name: "an image is warmed whole and never takes a player; the video after it gets first bytes",
+                isVideo: [true, false, true], current: 0,
+                plan: [.player(index: 0, priority: .viewerPage), .wholeFile(index: 1), .firstBytes(index: 2)]),
+        ]
+
+        // Fails if a window action moves: the forward `firstBytes(n+2)`, the last story's backward
+        // `firstBytes(n-2)`, the general branch's `player(n-1)`, the `!firstFrameShown` return, the early
+        // `slowNetwork` return, and `playerOrWholeFile` for an image.
+        @Test("the plan holds players and warms bytes by the window rules", arguments: StoryDownloadPlanTests.shapes)
+        func windowShapes(_ shape: Shape) {
+            #expect(StoryDownloadPlan.plan(
+                stories: shape.isVideo.map { .init(isVideo: $0) }, currentIndex: shape.current,
+                firstFrameShown: shape.firstFrameShown, slowNetwork: shape.slow
+            ) == shape.plan)
         }
 
         // Fails if no-Range byte actions stay FirstBytes: without Range only n±1

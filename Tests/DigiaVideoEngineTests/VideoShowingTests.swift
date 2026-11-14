@@ -347,6 +347,55 @@ extension EngineTests {
             #expect(video.state == .pending)
         }
 
+        // Guards the `reused.url != url` re-point in `VideoPlayerPool.borrow` as `show` reaches it (N5): a
+        // new URL under the same key (a dark-mode toggle) plays on the one player, with nothing left held.
+        @Test("rule 3: a new URL under the same key re-points the one player and leaves nothing held")
+        func newURLUnderTheKeyRepointsTheOnePlayer() throws {
+            let pool = pool(size: 2)
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: url(0), key: "card"))
+            let player = try #require(video.player)
+
+            video.show(VideoShowingSpec(url: url(1), key: "card"))
+
+            #expect(video.player === player)
+            #expect((player.avPlayer.currentItem?.asset as? AVURLAsset)?.url == URL(string: url(1)))
+            #expect(pool.heldKeys == ["card"])
+            #expect(pool.livePlayerCount == 1, "no leftover player")
+            video.close()
+            #expect(pool.heldKeys.isEmpty)
+        }
+
+        // Guards `player.setVolume(spec.volume)` ahead of `setMuted` in `attemptBorrow` and the volume update in
+        // `show`: the authored level is on the player from the start, independent of mute, so unmuting gives
+        // that level and not the player's default 1; and a freed player that last played at another level
+        // does not hand it to its next holder.
+        @Test("the authored volume is the level after unmute, also on a reused player")
+        func authoredVolumeSurvivesUnmute() throws {
+            let pool = pool(size: 2)
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: url(0), key: "pip", muted: true, volume: 0.5, autoplay: false))
+            let player = try #require(video.player)
+            #expect(player.avPlayer.isMuted)
+            #expect(player.avPlayer.volume == 0.5, "set while muted")
+
+            video.show(VideoShowingSpec(url: url(0), key: "pip", muted: false, volume: 0.5, autoplay: false))
+            #expect(!player.avPlayer.isMuted)
+            #expect(player.avPlayer.volume == 0.5, "audible at the authored level")
+            video.close()
+
+            // A freed player that last played at 0.8 is taken over by a new holder authored at 0.25.
+            let freed = pool.borrow(key: "story", url: URL(string: url(1))!, priority: .onScreen)
+            freed.avPlayer.volume = 0.8
+            pool.giveBack(key: "story", player: freed, priority: .onScreen)
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(2), key: "pip-2", muted: false, volume: 0.25, autoplay: false))
+
+            #expect(second.player === freed, "the freed player was reused")
+            #expect(freed.avPlayer.volume == 0.25)
+            second.close()
+        }
+
         // Guards `refreshState()`: the published state follows the showing (R1-04).
         @Test("state: pending, paused or playing from the rate, failed", .enabled(if: testkitAvailable, testkitSkipReason))
         func stateFollowsTheShowing() async throws {

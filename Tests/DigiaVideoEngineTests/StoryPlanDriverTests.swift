@@ -177,6 +177,31 @@ extension EngineTests {
             #expect(isSlow(completed), "a completed 512 KiB warm taking 10 s is a slow link")
         }
 
+        // Guards the `.wholeFile` arm of `StoryPlanDriver.updateBytes` and its `isVideoOf` split: an image
+        // is warmed whole as an image, a video whole as a video, and neither is a throughput sample.
+        @Test("a whole-file action warms an image as an image and a video as a video, with no vote")
+        func wholeFilesAreWarmedByKind() async {
+            let log = WarmLog()
+            let votes = WarmLog()
+            let driver = StoryPlanDriver(
+                pool: pool(size: 4),
+                warm: { url, kind, bytes in
+                    log.add("\(url) \(kind) \(bytes.map(String.init) ?? "-")")
+                    return 0
+                },
+                onWarm: { bytes, _ in votes.add("\(bytes)") })
+
+            driver.update(
+                actions: [.wholeFile(index: 1), .wholeFile(index: 2)],
+                urlOf: { "https://plan.test/\($0)" }, isVideoOf: { $0 == 2 }, keyOf: { key($0) })
+            _ = await waitUntilEngine(timeout: 2) { log.all.count >= 2 }
+
+            #expect(Set(log.all) == ["https://plan.test/1 image -", "https://plan.test/2 video -"])
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            #expect(votes.all.isEmpty)
+            driver.cancelAll()
+        }
+
         // Guards the `pool.borrow(key: key, url: url, priority: .onScreen)` hold in `storyRailHandover`.
         // Without it the card's player goes back to the free list in the gap, and the next borrow
         // under another key takes it and loads another video into it.

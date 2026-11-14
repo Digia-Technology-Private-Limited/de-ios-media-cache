@@ -93,6 +93,30 @@ extension EngineTests {
             #expect(!player.isPlaying)
         }
 
+        // 2b. Guards the item filter on the end observer in `DigiaVideoPlayer`: a looping video that ends
+        // starts over, and its neighbour, playing the same kind of item, is not restarted with it.
+        @Test("a looping player restarts only the item that ended")
+        func loopRestartsOnlyTheItemThatEnded() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let ending = player(.pixelBuffers)
+            let other = player(.pixelBuffers)
+            defer { ending.release(); other.release() }
+            for looping in [ending, other] {
+                looping.setLooping(true)
+                looping.replace(item: rig.item(rig.movieURL()))
+                looping.play()
+            }
+            #expect(await waitForPlayback { ending.positionMs > 300 && other.positionMs > 300 }, "both are playing")
+            other.seek(toMillis: 4_000)
+            #expect(await waitForPlayback { abs(other.positionMs - 4_000) < 400 })
+
+            ending.seek(toMillis: 11_800)
+
+            #expect(await waitForPlayback { ending.positionMs < 2_000 && ending.isPlaying }, "the ended one started over")
+            #expect(other.positionMs >= 4_000, "its neighbour carried on from 4 s: \(other.positionMs)")
+        }
+
         // 3a. Guards `isCurrent(item)` and the reset in `adopt` with a real player: after the pool
         // re-points it from a to b, the next first frame is b's (the playhead is near b's start,
         // where a was at 6 s) and no late a event follows the reset.

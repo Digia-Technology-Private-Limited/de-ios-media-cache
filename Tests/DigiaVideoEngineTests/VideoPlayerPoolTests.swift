@@ -4,8 +4,8 @@ import Testing
 
 @testable import DigiaVideoEngine
 
-// The pool's rules on bare players (no playback needed). The rules that need a mounted surface
-// (`MediaVideo`, `MediaVideoPlayback`) are tested in the core.
+// The pool's rules on bare players, and on a local movie where a rule needs a ready item (idle
+// release, remount, failure). What a surface passes to the engine is tested in the core.
 
 extension EngineTests {
     @MainActor
@@ -448,6 +448,116 @@ extension EngineTests {
             }
 
             #expect(pool.bookkeepingCount <= pool.maxPlayers)
+        }
+
+        // MARK: Idle, remount and failure with a real item
+
+        private let movieFile = EngineTestkit.workspaceURL()?
+            .appendingPathComponent("testkit/mock-server/assets/movie.mp4")
+
+        /// Seeks `player` to `seconds` and waits for the seek to land, on an item that is ready.
+        private func seek(_ player: DigiaVideoPlayer, toSeconds seconds: Double) async -> Bool {
+            guard await waitUntilEngine(condition: { player.avPlayer.currentItem?.status == .readyToPlay }) else { return false }
+            var landed = false
+            player.avPlayer.seek(
+                to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero
+            ) { _ in landed = true }
+            return await waitUntilEngine { landed }
+        }
+
+        // Guards the `replaceItem(of: free[index].player, with: nil)` pass in `trimParked` and the
+        // `releaseItem(old)` in `replaceItem`: a player nobody holds, though within the pool's size, lets
+        // go of its item once idle 8 s, through `releaseItem`, so the range cache stops downloading a
+        // file nobody shows. Not before 8 s: a remount in between gets the item back.
+        @Test("a player given back is let go of its item after 8 s idle, through releaseItem")
+        func idlePlayerReleasesItsItem() throws {
+            let time = FakeTime()
+            var released: [AVPlayerItem] = []
+            let pool = VideoPlayerPool(
+                maxPlayers: 2, clock: { time.now }, schedule: { time.schedule($0, $1) },
+                makeItem: { AVPlayerItem(url: $0) }, releaseItem: { released.append($0) })
+            let player = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            let item = try #require(player.avPlayer.currentItem)
+            pool.giveBack(key: "a", player: player, priority: .onScreen)
+
+            time.advance(to: VideoPlayerPool.parkSeconds - 0.1)
+            #expect(player.avPlayer.currentItem === item, "kept for a remount")
+            #expect(released.isEmpty)
+
+            time.advance(to: VideoPlayerPool.parkSeconds)
+            #expect(player.avPlayer.currentItem == nil, "the idle item was let go")
+            #expect(released == [item], "and handed to releaseItem, so its requests are cancelled")
+            #expect(pool.livePlayerCount == 1, "the player itself stays for the next borrow")
+        }
+
+        // Guards `if reused.url == url, reused.key == key, !reused.finished { resumeMs = reused.resumeMs }`
+        // in `borrow` and the playhead saved in `trimParked`: a player whose idle item was let go gets a
+        // new one, which must resume at the old playhead and not restart at 0 (N2 past the 8 s).
+        @Test("a remount after the idle item was let go resumes at the old playhead", .enabled(if: testkitAvailable, testkitSkipReason))
+        func remountAfterIdleResumes() async throws {
+            let time = FakeTime()
+            let pool = pool(size: 2, time: time)
+            let movie = try #require(movieFile)
+            let player = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            #expect(await seek(player, toSeconds: 3))
+            pool.giveBack(key: "card", player: player, priority: .onScreen)
+            time.advance(to: VideoPlayerPool.parkSeconds)
+            #expect(player.avPlayer.currentItem == nil, "the idle item was let go")
+
+            let back = pool.borrow(key: "card", url: movie, priority: .onScreen)
+
+            #expect(back === player)
+            #expect(back.avPlayer.currentItem != nil, "a new item")
+            let resumeMs = try #require(pool.takeResumeMs(for: "card", player: back))
+            #expect(abs(resumeMs - 3_000) <= 100)
+            #expect(pool.takeResumeMs(for: "card", player: back) == nil, "taken once")
+        }
+
+        // Guards the `reused.key != key || reused.finished` restart check in `borrow` (N2): a remount of
+        // the same key and URL within the park gets the same player and item where they were, not
+        // restarted. The same file under another key restarts.
+        @Test("a remount with the same key and URL resumes at its playhead; another key restarts", .enabled(if: testkitAvailable, testkitSkipReason))
+        func remountResumesAtThePlayhead() async throws {
+            let pool = pool(size: 2)
+            let movie = try #require(movieFile)
+            let player = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            let item = player.avPlayer.currentItem
+            #expect(await seek(player, toSeconds: 3))
+            pool.giveBack(key: "card", player: player, priority: .onScreen)
+
+            let back = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            #expect(back === player)
+            #expect(back.avPlayer.currentItem === item, "no new item")
+            #expect(abs(back.avPlayer.currentTime().seconds - 3) < 0.1, "not restarted")
+            #expect(pool.takeResumeMs(for: "card", player: back) == nil, "nothing to resume: it never stopped")
+
+            pool.giveBack(key: "card", player: back, priority: .onScreen)
+            let other = pool.borrow(key: "other-card", url: movie, priority: .onScreen)
+            #expect(other === player)
+            #expect(await waitUntilEngine { other.avPlayer.currentTime().seconds < 0.5 }, "the same file under another key restarts")
+        }
+
+        // Guards the `hasFailed` checks in `borrow` (R2-02): an AVPlayerItem never recovers, so a player
+        // whose item failed gets a new item before the next holder, whether it was given back or is
+        // still held by another hold.
+        @Test("a borrow never inherits a failed item")
+        func failedItemIsReplacedOnBorrow() async throws {
+            let pool = pool(size: 2)
+            let missing = URL(fileURLWithPath: "/nonexistent/\(UUID().uuidString).mp4")
+            let player = pool.borrow(key: "card", url: missing, priority: .onScreen)
+            let failed = try #require(player.avPlayer.currentItem)
+            #expect(await waitUntilEngine { failed.status == .failed })
+            pool.giveBack(key: "card", player: player, priority: .onScreen)
+
+            let back = pool.borrow(key: "card", url: missing, priority: .onScreen)
+            #expect(back === player)
+            #expect(back.avPlayer.currentItem !== failed, "a new item, not the failed one")
+            let second = try #require(back.avPlayer.currentItem)
+            #expect(await waitUntilEngine { second.status == .failed })
+
+            let shared = pool.borrow(key: "card", url: missing, priority: .viewerPage)
+            #expect(shared === player)
+            #expect(shared.avPlayer.currentItem !== second, "a second hold of a failed key retries too")
         }
     }
 }
