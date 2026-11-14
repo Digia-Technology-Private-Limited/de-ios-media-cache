@@ -148,6 +148,63 @@ extension EngineTests {
             #expect(pool.heldKeys.contains("page"))
         }
 
+        /// An item fixed at one status, so a holder reads as ready, still opening or failed.
+        private final class StatusItem: AVPlayerItem {
+            private let fixed: AVPlayerItem.Status
+            init(_ status: AVPlayerItem.Status) {
+                fixed = status
+                super.init(asset: AVURLAsset(url: URL(string: "https://pool.test/status.mp4")!), automaticallyLoadedAssetKeys: nil)
+            }
+            override var status: AVPlayerItem.Status { fixed }
+        }
+
+        // Guards the item filter and `victimRank`'s ready key in `decoderBusyVictim` (device test v5,
+        // bug 4): a holder with a failed item or none frees no decoder and is never taken; a ready one
+        // goes before one still opening, and paused before playing among the ready.
+        @Test("decoder busy takes ready paused, then ready playing, then opening, never failed or empty")
+        func decoderBusyTakesOnlyHoldersWithADecoder() {
+            let pool = pool(size: 8)
+            func hold(_ key: String, _ status: AVPlayerItem.Status?, playing: Bool = false) {
+                let player = pool.borrow(key: key, url: url(key), priority: .onScreen)
+                player.avPlayer.replaceCurrentItem(with: status.map { StatusItem($0) })
+                if playing { player.avPlayer.play() }
+            }
+            hold("failed", .failed)
+            hold("empty", nil)
+            hold("opening", .unknown)
+            hold("ready-playing", .readyToPlay, playing: true)
+            hold("ready-paused", .readyToPlay)
+            _ = pool.borrow(key: "busy", url: url("busy"), priority: .onScreen)
+            var evicted: [String] = []
+            for key in ["failed", "empty", "opening", "ready-playing", "ready-paused"] {
+                _ = pool.observeEviction(of: key) { evicted.append(key) }
+            }
+
+            for _ in 0..<4 { _ = pool.replaceForDecoderBusy(key: "busy", priority: .onScreen) }
+
+            #expect(evicted == ["ready-paused", "ready-playing", "opening"])
+            #expect(pool.heldKeys == ["failed", "empty", "busy"])
+        }
+
+        // Guards `priority != .viewerPage` and `victimRank`'s first key in `decoderBusyVictim` (device test
+        // v5, bug 3): the newly visible page may take the page being left, which keeps its `viewerPage`
+        // hold until the new page's first frame, but only after every other holder.
+        @Test("the newly visible page takes the page being left, after every other holder")
+        func newPageTakesThePageLeftLast() {
+            let pool = pool(size: 4)
+            _ = pool.borrow(key: "left", url: url("l"), priority: .viewerPage)
+            _ = pool.borrow(key: "rail", url: url("r"), priority: .onScreen)
+            _ = pool.borrow(key: "new", url: url("n"), priority: .viewerPage)
+            var evicted: [String] = []
+            for key in ["left", "rail"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+
+            _ = pool.replaceForDecoderBusy(key: "new", priority: .viewerPage)
+            _ = pool.replaceForDecoderBusy(key: "new", priority: .viewerPage)
+
+            #expect(evicted == ["rail", "left"])
+            #expect(pool.heldKeys == ["new"])
+        }
+
         // Guards `replace &&` in `replaceForDecoderBusy`: the prop off takes nobody, but still reports.
         @Test("replace false takes nobody's player")
         func replaceOffTakesNobody() {

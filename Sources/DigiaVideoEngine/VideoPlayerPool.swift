@@ -77,12 +77,13 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 /// - No live-player ceiling (decoder-driven capacity, 2026-11-13): every borrow gets a player. Up
 ///   to `maxPlayers` are pooled; above that a borrow gets an extra player. Capacity is met only
 ///   when a player fails because no decoder is free (`VideoFailure.decoderBusy`): its showing
-///   calls `replaceForDecoderBusy`, which takes another holder's player, the least recently
-///   borrowed paused holder first, else the least recently borrowed playing one. Never the
-///   borrower's own key, and never a story page's (Stage 1, `PoolPriority.isStage1`) for a
-///   Stage-2 borrower. The holder taken is told and shows its still; its playhead is kept so it
-///   resumes there when it is shown again (`takeResumeMs`, decision 2a). Nobody takes a player
-///   back automatically.
+///   calls `replaceForDecoderBusy`, which takes another holder's player that can hold a decoder
+///   (not one with no item or a failed one): ready and paused first, then ready and playing, then
+///   still opening; the least recently borrowed within each. Never the borrower's own key, never a
+///   story page's (Stage 1, `PoolPriority.isStage1`) for a Stage-2 borrower, and the visible
+///   page's (`viewerPage`) only for the newly visible page, as the page being left, last. The
+///   holder taken is told and shows its still; its playhead is kept so it resumes there when it
+///   is shown again (`takeResumeMs`, decision 2a). Nobody takes a player back automatically.
 /// - Wait queue (2026-11-12): `wait` / `updateWait` / `cancelWait` and the wake path are kept but
 ///   unused (owner, 2026-11-13): no showing waits any more. With no ceiling, a waiter whose key is
 ///   not held is woken at once.
@@ -278,15 +279,13 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     /// `key`'s player failed because no decoder is free (`VideoFailure.decoderBusy`). With
-    /// `replace`, takes another holder's player to free its decoder: the least recently borrowed
-    /// paused holder first, else the least recently borrowed playing one; never `key` itself, and
-    /// never a holder with a Stage-1 hold when `priority` is Stage 2. The holder taken is told
-    /// (its eviction observers) and its playhead kept. `key`'s player then gets a new item of its
+    /// `replace`, takes another holder's player to free its decoder, in `decoderBusyVictim`'s
+    /// order. The holder taken is told (its eviction observers) and its playhead kept. `key`'s player then gets a new item of its
     /// URL and is returned. Nil when `replace` is false, `key` is not held, or there is nothing to
     /// take: the caller shows its still and gives its hold back. Reported through `onDecoderBusy`.
     @MainActor
     public func replaceForDecoderBusy(key: String, priority: PoolPriority, replace: Bool = true) -> DigiaVideoPlayer? {
-        let victim = replace && holders[key] != nil ? decoderBusyVictim(for: key, stage1: priority.isStage1) : nil
+        let victim = replace && holders[key] != nil ? decoderBusyVictim(for: key, priority: priority) : nil
         reportDecoderBusy(replaced: victim != nil)
         guard let victim, let taken = holders.removeValue(forKey: victim), var holder = holders[key] else { return nil }
         take(taken, of: victim)
@@ -502,13 +501,36 @@ public final class VideoPlayerPool: @unchecked Sendable {
         reserved.removeAll { $0 == key }
     }
 
-    /// The holder a decoder-busy `key` takes: paused before playing, least recently borrowed
-    /// within each; never `key`, never a holder with a visible story page's hold (`viewerPage`), and no holder with any Stage-1 hold for a Stage-2 borrower.
+    /// The holder a decoder-busy `key` takes. Only a holder that can hold a decoder counts: one with
+    /// no item or a failed item frees nothing, so it is never taken. Order: ready and paused, ready
+    /// and playing, then not yet ready (still opening, last resort); least recently borrowed within
+    /// each. Never `key`; no holder with any Stage-1 hold for a Stage-2 borrower; a holder with a
+    /// visible story page's hold (`viewerPage`) only for a `viewerPage` borrower, and after every
+    /// other holder: only one page is visible, so the other is the page being left, whose hold
+    /// lasts until the new page's first frame (G-05).
     @MainActor
-    private func decoderBusyVictim(for key: String, stage1: Bool) -> String? {
-        holders.filter { $0.key != key && !$0.value.holds.contains(.viewerPage) && (stage1 || $0.value.holds.allSatisfy { !$0.isStage1 }) }
-            .min { ($0.value.player.avPlayer.rate == 0 ? 0 : 1, $0.value.seq) < ($1.value.player.avPlayer.rate == 0 ? 0 : 1, $1.value.seq) }?
-            .key
+    private func decoderBusyVictim(for key: String, priority: PoolPriority) -> String? {
+        holders.filter { entry in
+            let holds = entry.value.holds
+            guard entry.key != key, let status = entry.value.player.avPlayer.currentItem?.status, status != .failed
+            else { return false }
+            if holds.contains(.viewerPage), priority != .viewerPage { return false }
+            return priority.isStage1 || holds.allSatisfy { !$0.isStage1 }
+        }
+        .min { Self.victimRank($0.value) < Self.victimRank($1.value) }?
+        .key
+    }
+
+    /// `decoderBusyVictim`'s order: the page being left last, then not ready after ready, then
+    /// playing after paused, then the least recently borrowed.
+    private static func victimRank(_ holder: Holder) -> (Int, Int, Int, UInt64) {
+        let avPlayer = holder.player.avPlayer
+        return (
+            holder.holds.contains(.viewerPage) ? 1 : 0,
+            avPlayer.currentItem?.status == .readyToPlay ? 0 : 1,
+            avPlayer.rate == 0 ? 0 : 1,
+            holder.seq
+        )
     }
 
     /// Memory pressure's eviction: keeps no playhead, since a story page always restarts (owner,
