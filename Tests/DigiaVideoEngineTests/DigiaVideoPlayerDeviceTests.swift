@@ -362,6 +362,53 @@ extension EngineTests {
             #expect(log.failures.isEmpty)
         }
 
+        // DEV-13 (second player): once the first view has fetched the bytes, another player plays the
+        // same URL with no new origin request. Not DEV-14: no concurrent warm here.
+        @Test("a second player plays a cached video with zero new origin requests")
+        func aSecondPlayerReadsTheCache() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let url = rig.movieURL()
+            let first = player(.pixelBuffers)
+            defer { first.release() }
+            let firstLog = EventLog(first)
+            first.replace(item: rig.item(url))
+            first.play()
+            #expect(await waitForPlayback { !firstLog.firstFrames.isEmpty && first.positionMs > 1_000 })
+            first.pause()
+            let afterFirst = rig.requests.count
+            #expect(afterFirst > 0, "the first player fetched from the origin")
+
+            let second = player(.pixelBuffers)
+            defer { second.release() }
+            let secondLog = EventLog(second)
+            second.replace(item: rig.item(url))
+            second.play()
+            #expect(await waitForPlayback { !secondLog.firstFrames.isEmpty && second.positionMs > 1_000 })
+            #expect(secondLog.failures.isEmpty)
+            #expect(rig.requests.count == afterFirst, "the second player read the cache")
+        }
+
+        // DEV-25 (new): a video the store evicted is fetched from the origin again.
+        @Test("an evicted video is fetched again")
+        func anEvictedVideoIsFetchedAgain() async throws {
+            let rig = try await DeviceRig.make(maxBytes: 400 * 1_024)
+            defer { rig.end() }
+            let first = rig.movieURL("first.mp4")
+            let second = rig.movieURL("second.mp4")
+            await rig.warm(first, bytes: 400 * 1_024)
+            await rig.warm(second, bytes: 400 * 1_024)
+            let before = rig.requests.count
+
+            let player = player(.pixelBuffers)
+            defer { player.release() }
+            let log = EventLog(player)
+            player.replace(item: rig.item(first))
+            player.play()
+            #expect(await waitForPlayback { !log.firstFrames.isEmpty && player.positionMs > 1_000 })
+            #expect(rig.requests.count > before, "the evicted first video came from the origin again")
+        }
+
         // 11. Guards `videoFailure(of:error:)` through a real player and the real cache: the range
         // cache's 404 and 503 keep their status (the core maps only 400..499, R1-09), and bytes that
         // do not parse are a decode failure.

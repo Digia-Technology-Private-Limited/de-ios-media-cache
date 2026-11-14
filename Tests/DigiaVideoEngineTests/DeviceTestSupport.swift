@@ -15,6 +15,12 @@ extension Tag {
 /// (which a `URLProtocol` never reaches, so an HLS stream needs this) read from it. It answers
 /// `Range` requests with a 206, as a CDN does, logs the paths asked for, and can be stopped.
 final class LocalOrigin: @unchecked Sendable {
+    /// One request the origin received: the path and its `Range` header, if any.
+    struct Request: Equatable, Sendable {
+        let path: String
+        let range: String?
+    }
+
     enum Reply: Sendable {
         case body(Data, contentType: String)
         case status(Int)
@@ -27,6 +33,7 @@ final class LocalOrigin: @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [String: Reply] = [:]
     private var hits: [String: Int] = [:]
+    private var requestLog: [Request] = []
     private var port: UInt16 = 0
 
     init() throws {
@@ -73,6 +80,9 @@ final class LocalOrigin: @unchecked Sendable {
         lock.withLock { replies["/" + path] = reply }
     }
 
+    /// Every request received, in arrival order.
+    var requests: [Request] { lock.withLock { requestLog } }
+
     func requests(for path: String) -> Int {
         lock.withLock { hits["/" + path] ?? 0 }
     }
@@ -110,6 +120,7 @@ final class LocalOrigin: @unchecked Sendable {
             .map { $0.dropFirst("range:".count).trimmingCharacters(in: .whitespaces) }
         let reply = lock.withLock { () -> Reply? in
             hits[path, default: 0] += 1
+            requestLog.append(Request(path: path, range: range))
             return replies[path]
         }
         if case .drop? = reply {
@@ -180,21 +191,21 @@ final class DeviceRig {
     private let cacheFolder: URL
     private let movie: Data
 
-    private init(origin: LocalOrigin, folder: URL, movie: Data) {
+    private init(origin: LocalOrigin, folder: URL, movie: Data, maxBytes: Int64) {
         self.origin = origin
         cacheFolder = folder
         self.movie = movie
-        store = MediaRangeCacheStore(folder: folder)
+        store = MediaRangeCacheStore(folder: folder, maxBytes: maxBytes)
         loader = MediaResourceLoader(store: store)
     }
 
-    static func make() async throws -> DeviceRig {
+    static func make(maxBytes: Int64 = MediaRangeCacheStore.defaultMaxBytes) async throws -> DeviceRig {
         let workspace = try #require(EngineTestkit.workspaceURL())
         let movie = try Data(contentsOf: workspace.appendingPathComponent("testkit/mock-server/assets/movie.mp4"))
         let origin = try LocalOrigin()
         try await origin.start()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("engine-device-\(UUID().uuidString)")
-        return DeviceRig(origin: origin, folder: folder, movie: movie)
+        return DeviceRig(origin: origin, folder: folder, movie: movie, maxBytes: maxBytes)
     }
 
     /// The Test Kit movie (320x240, 12.6 s) at a fresh URL.
@@ -203,6 +214,17 @@ final class DeviceRig {
         origin.set(.body(movie, contentType: "video/mp4"), for: path)
         return origin.url(path)
     }
+
+    /// Warms the first `bytes` of `url` into the rig's store.
+    @discardableResult
+    func warm(_ url: URL, bytes: Int) async -> Int {
+        await warmVideoBytes(url.absoluteString, bytes: bytes, store: store)
+    }
+
+    func stopOrigin() { origin.stop() }
+
+    /// Every request the origin received, in arrival order.
+    var requests: [LocalOrigin.Request] { origin.requests }
 
     /// A URL the origin answers with `status`.
     func statusURL(_ status: Int, name: String = "movie.mp4") -> URL {
