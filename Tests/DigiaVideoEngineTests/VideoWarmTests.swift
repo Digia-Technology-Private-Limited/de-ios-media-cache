@@ -9,10 +9,15 @@ import Testing
 /// Serves one body per URL, sliced by the asked range; a URL it doesn't know fails.
 private actor FakeOrigin: RangeFetchClient {
     private var bodies: [String: Data] = [:]
+    private var fetches = 0
 
     func set(_ body: Data, for url: URL) { bodies[url.absoluteString] = body }
 
+    /// How many times the cache went to the origin.
+    func fetchCount() -> Int { fetches }
+
     func fetch(url: URL, range: Range<Int64>?) async throws -> RangeFetchResponse {
+        fetches += 1
         guard let body = bodies[url.absoluteString] else { throw URLError(.badServerResponse) }
         let lower = min(Int(range?.lowerBound ?? 0), body.count)
         let upper = range.map { $0.upperBound == .max ? body.count : min(Int($0.upperBound), body.count) } ?? body.count
@@ -47,6 +52,38 @@ extension EngineTests {
             let delivered = await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store())
 
             #expect(delivered == 0)
+        }
+
+        // WARM-01
+        // Guards the stored-bytes check in `MediaRangeCacheStore.serve` (`planCacheActions`) as `warmVideoBytes`
+        // reaches it: a warm of bytes already stored makes no call to the origin.
+        @Test("warming a range that is already stored makes no upstream call")
+        func warmingStoredBytesMakesNoUpstreamCall() async {
+            await origin.set(Data(repeating: 7, count: 200_000), for: video)
+            let store = store()
+            let first = await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store)
+            let calls = await origin.fetchCount()
+            #expect(first == Self.warmBytes)
+            #expect(calls > 0, "the first warm fetched")
+
+            let second = await warmVideoBytes(video.absoluteString, bytes: Self.warmBytes, store: store)
+
+            #expect(second == Self.warmBytes)
+            #expect(await origin.fetchCount() == calls, "the second warm went upstream again")
+        }
+
+        // WARM-03
+        // Guards `guard MediaResourceLoader.isCacheable(parsed)` in `warmVideoBytes`: a stream (HLS) has nothing
+        // to warm, so the warm fetches and stores nothing and answers 0 even though the origin would serve it.
+        @Test("a warm of a stream fetches nothing and answers 0")
+        func warmingAStreamFetchesNothing() async {
+            let stream = URL(string: "https://warm.test/live/master.m3u8?token=abc")!
+            await origin.set(Data(repeating: 1, count: 512), for: stream)
+
+            let delivered = await warmVideoBytes(stream.absoluteString, bytes: 512, store: store())
+
+            #expect(delivered == 0)
+            #expect(await origin.fetchCount() == 0)
         }
 
         // Guards `min(asked, Int(total))` in `warmVideoBytes`: a clip shorter than the window delivers

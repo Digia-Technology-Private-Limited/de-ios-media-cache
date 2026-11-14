@@ -381,6 +381,24 @@ extension EngineTests {
             }
         }
 
+        // DEV-18
+        // Guards the fall-through to `.network` in `videoFailure(error:errorLogStatus:)`: an origin that closes
+        // the connection with no response is a network fault, not an author error (`http`, `decode`).
+        @Test("a dropped connection is a network failure")
+        func aDroppedConnectionIsANetworkFailure() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let player = player(.pixelBuffers)
+            defer { player.release() }
+            let log = EventLog(player)
+
+            player.replace(item: rig.item(rig.dropURL()))
+            player.play()
+
+            #expect(await waitForPlayback { !log.failures.isEmpty })
+            #expect(log.failures.first == .network)
+        }
+
         // 12. Guards the stream path: an HLS stream (which bypasses the cache) plays, and its
         // playlist's 404 is reported as one.
         @Test("an HLS stream plays; its playlist 404 is reported")

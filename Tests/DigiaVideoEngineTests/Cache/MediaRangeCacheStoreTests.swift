@@ -331,6 +331,54 @@ struct MediaRangeCacheStoreTests {
         #expect(await fake.callCount() == 1)
     }
 
+    // CACHE-16
+    // Guards `byteRangeAccessSupported: result.rangeSupported` in `runFetch`: nothing is known before the
+    // first answer; a 206 records Range support, and a 200 sent despite the Range header records none.
+    @Test("the Range-support verdict is recorded from the responses")
+    func rangeSupportIsRecordedFromResponses() async throws {
+        let fake = FakeRangeFetchClient()
+        let supported = videoURL("ranged.mp4")
+        let ignored = videoURL("whole.mp4")
+        await fake.setBehavior(url: supported, body: patternBody(count: 256))
+        await fake.setBehavior(url: ignored, body: patternBody(count: 256), totalLength: 256, rangeSupported: false)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        #expect(await store.contentInfo(for: supported) == nil, "unknown before the first answer")
+
+        _ = try await store.read(url: supported, offset: 0, length: 64)
+        _ = try await store.read(url: ignored, offset: 0, length: 64)
+
+        #expect(await store.contentInfo(for: supported)?.byteRangeAccessSupported == true)
+        #expect(await store.contentInfo(for: ignored)?.byteRangeAccessSupported == false)
+    }
+
+    // CACHE-18
+    // Guards the reader's `leave` and the orphan timer's `fetch.task?.cancel()`: cancelling a warm returns
+    // to its caller at once, and with no reader left the upstream fetch it was waiting on is cancelled too.
+    @Test("cancelling a warm completes promptly and stops its fetch")
+    func cancellingAWarmCompletesPromptlyAndStopsItsFetch() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        await fake.setBehavior(url: url, body: patternBody(count: 256))
+        await fake.setDelay(60_000_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let warm = Task { try await store.warm(url: url, offset: 0, length: 64) }
+        #expect(await waitUntil { await fake.callCount() == 1 })
+        let cancelled = Date()
+        warm.cancel()
+        do {
+            _ = try await warm.value
+            Issue.record("a cancelled warm should throw")
+        } catch {
+            #expect(error is CancellationError)
+        }
+
+        #expect(Date().timeIntervalSince(cancelled) < 1, "the warm returned without waiting for the origin")
+        #expect(await waitUntil { await fake.didObserveCancellation() }, "the fetch itself was cancelled")
+    }
+
     @Test("cancelling a read cancels its fetch")
     func cancelledReadCancelsFetch() async throws {
         let fake = FakeRangeFetchClient()

@@ -450,6 +450,151 @@ extension EngineTests {
             #expect(pool.bookkeepingCount <= pool.maxPlayers)
         }
 
+        private func itemURL(of player: DigiaVideoPlayer) -> URL? {
+            (player.avPlayer.currentItem?.asset as? AVURLAsset)?.url
+        }
+
+        // POOL-01
+        // Guards `replaceItem(of: reused.player.avPlayer, with: makeItem(url))` for `reused.url != url` in
+        // `borrow`: a freed player handed to another key and URL is re-pointed to the new URL's item.
+        @Test("a freed player is reused for another key and URL, re-pointed to the new URL's item")
+        func reusesAFreePlayerByRepointing() {
+            let pool = pool(size: 2)
+            let first = pool.borrow(key: "a", url: url("one"), priority: .onScreen)
+            pool.giveBack(key: "a", player: first, priority: .onScreen)
+
+            let second = pool.borrow(key: "b", url: url("two"), priority: .onScreen)
+
+            #expect(second === first)
+            #expect(pool.livePlayerCount == 1, "no second player was made")
+            #expect(itemURL(of: second) == url("two"))
+        }
+
+        // POOL-09
+        // Guards the per-hold removal in `giveBack` (`holds.remove(at:)`) with `holds.allSatisfy` in
+        // `decoderBusyVictim`: once the viewer gives its hold back while a tile still holds the key, the
+        // key is Stage 2 again and a Stage-2 borrower can take it; a neighbour page's key is never taken.
+        @Test("a key drops to Stage 2 when the viewer gives its hold back while a tile still holds it")
+        func keyDropsToStageTwoWhenTheViewerGivesItBack() throws {
+            let pool = pool(size: 4)
+            let shared = pool.borrow(key: "story-1", url: url("s1"), priority: .viewerPage)
+            _ = pool.borrow(key: "story-1", url: url("s1"), priority: .onScreen)
+            _ = pool.borrow(key: "story-0", url: url("s0"), priority: .viewerPrev)
+            pool.giveBack(key: "story-1", player: shared, priority: .viewerPage)
+            _ = pool.borrow(key: "canvas", url: url("c"), priority: .onScreen)
+            var evicted: [String] = []
+            for key in ["story-0", "story-1"] { _ = pool.observeEviction(of: key) { evicted.append(key) } }
+
+            _ = try #require(pool.replaceForDecoderBusy(key: "canvas", priority: .onScreen))
+
+            #expect(evicted == ["story-1"])
+            #expect(pool.heldKeys == ["story-0", "canvas"])
+        }
+
+        // POOL-17
+        // Guards `free.lastIndex { $0.key == key && $0.url == url }` in `borrow`: when two keys are freed
+        // and borrowed again, each gets the player that last played its key and URL, not the last freed.
+        @Test("free-player reuse prefers the player that last played this key and URL")
+        func freeReusePrefersThePlayerThatPlayedThisKeyAndUrl() {
+            let pool = pool(size: 4)
+            let a = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            let b = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
+            let itemA = a.avPlayer.currentItem
+            let itemB = b.avPlayer.currentItem
+            // Freed b then a, so taking the last freed would hand "b" a's player.
+            pool.giveBack(key: "b", player: b, priority: .onScreen)
+            pool.giveBack(key: "a", player: a, priority: .onScreen)
+
+            let bAgain = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
+            let aAgain = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+
+            #expect(bAgain === b)
+            #expect(aAgain === a)
+            #expect(bAgain.avPlayer.currentItem === itemB && aAgain.avPlayer.currentItem === itemA, "nothing re-pointed")
+        }
+
+        // POOL-25
+        // Guards `release()`: it destroys every held and every free player, forgets the holders so a later
+        // give-back is a no-op, and the next borrow gets a new player.
+        @Test("release destroys every held and free player; later give-backs are silent; the next borrow is fresh")
+        func releaseDestroysAllAndLaterGiveBacksAreSilent() {
+            let pool = pool(size: 4)
+            let held = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            let freed = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
+            pool.giveBack(key: "b", player: freed, priority: .onScreen)
+
+            pool.release()
+
+            #expect(held.avPlayer.currentItem == nil)
+            #expect(freed.avPlayer.currentItem == nil)
+            pool.giveBack(key: "a", player: held, priority: .onScreen)
+            #expect(pool.livePlayerCount == 0, "the late give-back put nothing back in the free list")
+            let fresh = pool.borrow(key: "c", url: url("c"), priority: .onScreen)
+            #expect(fresh !== held && fresh !== freed)
+            #expect(pool.livePlayerCount == 1)
+        }
+
+        // POOL-28
+        // Guards `guard holder.holds.isEmpty else { ... return }` in `giveBack`: a key with two holds is
+        // freed only when the last hold gives back, and stays playing until then.
+        @Test("a key with two holds is freed only when the last hold gives back")
+        func aKeyWithTwoHoldsIsFreedOnTheLastGiveBack() {
+            let pool = pool(size: 2)
+            let first = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            let share = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            #expect(share === first)
+            first.avPlayer.play()
+
+            pool.giveBack(key: "a", player: share, priority: .onScreen)
+            #expect(pool.heldKeys == ["a"])
+            #expect(first.avPlayer.rate > 0, "the other hold still plays")
+
+            pool.giveBack(key: "a", player: first, priority: .onScreen)
+            #expect(pool.heldKeys.isEmpty)
+            #expect(first.avPlayer.rate == 0)
+        }
+
+        // POOL-29
+        // Guards `holder.player === player` in `giveBack`: a give-back by a player that no longer holds the
+        // key (taken by a replacement, the key then borrowed again on another player) frees nothing.
+        @Test("a stale give-back by a player that no longer holds the key frees nothing")
+        func aStaleGiveBackFreesNothing() throws {
+            let pool = pool(size: 1)
+            let victim = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            _ = pool.borrow(key: "b", url: url("b"), priority: .viewerPage)
+            let busy = try #require(pool.replaceForDecoderBusy(key: "b", priority: .viewerPage))
+            pool.giveBack(key: "b", player: busy, priority: .viewerPage)
+            // The taken key is borrowed again, on the freed player.
+            let renewed = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            #expect(renewed !== victim)
+            renewed.avPlayer.play()
+
+            pool.giveBack(key: "a", player: victim, priority: .onScreen)
+
+            #expect(pool.heldKeys == ["a"])
+            #expect(pool.heldPlayer(for: "a") === renewed)
+            #expect(renewed.avPlayer.rate > 0, "the stale give-back did not pause the new holder's player")
+            #expect(pool.livePlayerCount == 1)
+        }
+
+        // POOL-30
+        // Guards the `holders[key]` lookup in `giveBack` that a first give-back clears: a second give-back of
+        // a hold already given back is a no-op, so the player is never in the free list twice.
+        @Test("a second give-back of a hold already given back is a no-op; two borrows never share one player")
+        func aSecondGiveBackNeverPutsAPlayerInTheFreeListTwice() {
+            let pool = pool(size: 4)
+            let player = pool.borrow(key: "a", url: url("a"), priority: .onScreen)
+            pool.giveBack(key: "a", player: player, priority: .onScreen)
+
+            pool.giveBack(key: "a", player: player, priority: .onScreen)
+
+            let b = pool.borrow(key: "b", url: url("b"), priority: .onScreen)
+            let c = pool.borrow(key: "c", url: url("c"), priority: .onScreen)
+            #expect(b === player)
+            #expect(c !== b, "the second borrow got its own player, not the one b holds")
+            #expect(pool.livePlayerCount == 2)
+        }
+
         // MARK: Idle, remount and failure with a real item
 
         private let movieFile = EngineTestkit.workspaceURL()?
@@ -535,6 +680,33 @@ extension EngineTests {
             let other = pool.borrow(key: "other-card", url: movie, priority: .onScreen)
             #expect(other === player)
             #expect(await waitUntilEngine { other.avPlayer.currentTime().seconds < 0.5 }, "the same file under another key restarts")
+        }
+
+        // POOL-13
+        // Guards `finished: Self.isFinished(...)` in `giveBack` with `reused.finished` in `borrow`: a showing
+        // given back within `finishedWithin` of its end restarts on its next borrow, and a finished one
+        // whose idle item was let go resumes at no playhead (`!reused.finished`), not into the end card.
+        @Test("a showing given back near its end records no resume: a revisit restarts", .enabled(if: testkitAvailable, testkitSkipReason))
+        func giveBackNearTheEndRecordsNoResume() async throws {
+            let time = FakeTime()
+            let pool = pool(size: 2, time: time)
+            let movie = try #require(movieFile)
+            let player = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            #expect(await waitUntilEngine { player.avPlayer.currentItem?.status == .readyToPlay })
+            let nearEnd = try #require(player.avPlayer.currentItem?.duration.seconds) - 0.2
+            #expect(await seek(player, toSeconds: nearEnd))
+            pool.giveBack(key: "card", player: player, priority: .onScreen)
+
+            let back = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            #expect(back === player)
+            #expect(await waitUntilEngine { back.avPlayer.currentTime().seconds < 0.5 }, "a finished showing restarts")
+
+            #expect(await seek(back, toSeconds: nearEnd))
+            pool.giveBack(key: "card", player: back, priority: .onScreen)
+            time.advance(to: VideoPlayerPool.parkSeconds)
+            #expect(back.avPlayer.currentItem == nil, "the idle item was let go")
+            let again = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            #expect(pool.takeResumeMs(for: "card", player: again) == nil, "a finished showing has no playhead to resume")
         }
 
         // Guards the `hasFailed` checks in `borrow` (R2-02): an AVPlayerItem never recovers, so a player

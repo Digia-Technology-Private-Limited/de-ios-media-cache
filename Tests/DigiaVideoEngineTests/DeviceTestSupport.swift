@@ -18,6 +18,8 @@ final class LocalOrigin: @unchecked Sendable {
     enum Reply: Sendable {
         case body(Data, contentType: String)
         case status(Int)
+        /// Reads the request, then closes the connection with no response.
+        case drop
     }
 
     private let listener: NWListener
@@ -110,6 +112,10 @@ final class LocalOrigin: @unchecked Sendable {
             hits[path, default: 0] += 1
             return replies[path]
         }
+        if case .drop? = reply {
+            connection.cancel()
+            return
+        }
         var status = 404
         var headers: [String: String] = [:]
         var body = Data()
@@ -126,7 +132,7 @@ final class LocalOrigin: @unchecked Sendable {
             }
         case let .status(code)?:
             status = code
-        case nil:
+        case .drop?, nil:
             break
         }
         if status == 404 { log("404 \(lines.first ?? "")") }
@@ -202,6 +208,13 @@ final class DeviceRig {
     func statusURL(_ status: Int, name: String = "movie.mp4") -> URL {
         let path = "\(origin.folder())/\(name)"
         origin.set(.status(status), for: path)
+        return origin.url(path)
+    }
+
+    /// A URL whose connection the origin closes with no response.
+    func dropURL() -> URL {
+        let path = "\(origin.folder())/clip.mp4"
+        origin.set(.drop, for: path)
         return origin.url(path)
     }
 

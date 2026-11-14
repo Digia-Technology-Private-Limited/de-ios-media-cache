@@ -226,6 +226,22 @@ extension EngineTests {
             player.release()
         }
 
+        // PLR-15
+        // Guards `avPlayer.isMuted = false` in `setVolume`: setting a level clears an explicit mute, since
+        // `VideoShowing` sets the volume first and the mute after, and the plan unmutes neighbours with it.
+        @Test("setVolume clears an explicit mute")
+        func setVolumeClearsAnExplicitMute() {
+            let player = DigiaVideoPlayer()
+            player.setMuted(true)
+            #expect(player.avPlayer.isMuted)
+
+            player.setVolume(0.7)
+
+            #expect(!player.avPlayer.isMuted)
+            #expect(player.avPlayer.volume == 0.7)
+            player.release()
+        }
+
         /// Ready for display when the test says, so a readiness hop can be replayed without real
         /// frames.
         private final class ReadyLayer: AVPlayerLayer {

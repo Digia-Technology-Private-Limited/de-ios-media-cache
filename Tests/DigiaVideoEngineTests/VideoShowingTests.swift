@@ -250,13 +250,16 @@ extension EngineTests {
             video.close()
         }
 
+        // SHOW-15 (the `onGiveUp` assertion below)
         // Guards `releasePlayer()` in `fail` and the `failure == nil` once-guard.
         @Test("rule 6: a failure gives the player back at once and reports once")
         func failureGivesBackAndReportsOnce() throws {
             let pool = pool(size: 1)
             let failing = showing(pool)
             var failures: [VideoShowingFailure] = []
+            var gaveUp = 0
             failing.onFailure = { failures.append($0) }
+            failing.onGiveUp = { gaveUp += 1 }
             failing.show(VideoShowingSpec(url: url(0), key: "a"))
             let player = try #require(failing.player)
 
@@ -264,6 +267,8 @@ extension EngineTests {
             failing.videoPlayer(player, didFail: .http(404), error: nil)
 
             #expect(failures == [.player(.http(404))])
+            // SHOW-15: only a showing that fell back to its still with no player gives up, never a failure.
+            #expect(gaveUp == 0)
             #expect(failing.player == nil)
             #expect(failing.state == .failed(.player(.http(404))))
             #expect(pool.heldKeys.isEmpty)
@@ -289,7 +294,8 @@ extension EngineTests {
             #expect(pool.livePlayerCount == 0, "a player of the showing's own key is destroyed")
         }
 
-        // Guards `resumeWhenActive = ... rate > 0` in `setAppActive`.
+        // SHOW-19 (the double-background part at the end)
+        // Guards `resumeWhenActive = ... rate > 0` in `setAppActive`, and `guard !appPaused` in its first branch.
         @Test("rule 8: the background pauses what played; the foreground resumes only that", .enabled(if: testkitAvailable, testkitSkipReason))
         func backgroundResumesOnlyWhatItPaused() async throws {
             let pool = pool(size: 2)
@@ -309,6 +315,13 @@ extension EngineTests {
 
             #expect(await waitUntilEngine { playingPlayer.avPlayer.rate != 0 })
             #expect(pausedPlayer.avPlayer.rate == 0)
+
+            // SHOW-19: willResign then didEnterBackground. The second signal finds the player the first
+            // one paused, and must not turn the resume flag off.
+            playing.setAppActive(false)
+            playing.setAppActive(false)
+            playing.setAppActive(true)
+            #expect(await waitUntilEngine { playingPlayer.avPlayer.rate != 0 }, "a second background signal kept the resume flag")
             playing.close()
             paused.close()
         }
@@ -430,6 +443,117 @@ extension EngineTests {
             video.setAppActive(true)
             #expect(await waitUntilEngine { player.avPlayer.rate != 0 })
             video.close()
+        }
+
+        // SHOW-02
+        // Guards the removed ceiling and queue in `attemptBorrow`: a second showing on a size-1 pool gets its
+        // own player at once, and nothing waits.
+        @Test("with no ceiling a second showing on a size-1 pool gets a player at once and none waits")
+        func everyShowingGetsAPlayerAndNoneWaits() throws {
+            let pool = pool(size: 1)
+            let a = showing(pool), b = showing(pool)
+
+            a.show(VideoShowingSpec(url: url(0), key: "a"))
+            b.show(VideoShowingSpec(url: url(1), key: "b"))
+
+            let first = try #require(a.player), second = try #require(b.player)
+            #expect(first !== second)
+            #expect(a.wantsPlaying && b.wantsPlaying)
+            #expect(a.state != .waiting && b.state != .waiting)
+            #expect(pool.queuedKeys.isEmpty)
+            #expect(pool.heldKeys == ["a", "b"])
+            a.close(); b.close()
+        }
+
+        // SHOW-03
+        // Guards `self.wantsPlaying = playing` in `watchRate`: a pause or play from the native controls of a
+        // Stage-2 video is the showing's play intent, so the intent follows what the user last did.
+        @Test("a pause or play from the native controls is the play intent", .enabled(if: testkitAvailable, testkitSkipReason))
+        func aControllerPauseIsThePlayIntent() async throws {
+            let pool = pool(size: 1)
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: movie, key: "a", autoplay: true))
+            let player = try #require(video.player)
+            #expect(await waitUntilEngine { player.avPlayer.rate != 0 })
+            #expect(video.wantsPlaying)
+
+            player.avPlayer.pause()
+            #expect(await waitUntilEngine { !video.wantsPlaying }, "the native pause is the intent")
+            #expect(video.state == .paused(player))
+
+            player.avPlayer.play()
+            #expect(await waitUntilEngine { video.wantsPlaying }, "and so is the native play")
+            video.close()
+        }
+
+        // SHOW-12
+        // Guards `spec.startMs ?? idle` in `attemptBorrow`: a surface joining a held key with no startMs keeps
+        // the playhead and seeks nowhere, and a remount that names startMs 0 restarts the player it reuses.
+        @Test("a joining surface keeps the playhead; a remount with startMs 0 restarts", .enabled(if: testkitAvailable, testkitSkipReason))
+        func startRulesForAJoinAndARemount() async throws {
+            let pool = pool(size: 2)
+            let first = showing(pool)
+            first.show(VideoShowingSpec(url: movie, key: "k", autoplay: false, startMs: 2_000))
+            let player = try #require(first.player)
+            #expect(await waitUntilEngine { player.avPlayer.currentTime().seconds >= 1.9 }, "it started at startMs")
+
+            let joined = showing(pool)
+            joined.show(VideoShowingSpec(url: movie, key: "k", autoplay: false))
+            #expect(joined.player === player)
+            #expect(joined.pendingStartMs == nil, "no seek for a joining surface")
+            try await Task.sleep(nanoseconds: 200_000_000)
+            #expect(player.avPlayer.currentTime().seconds >= 1.9, "the playhead stayed")
+            joined.close()
+            first.close()
+
+            let remount = showing(pool)
+            remount.show(VideoShowingSpec(url: movie, key: "k", autoplay: false, startMs: 0))
+            #expect(remount.player === player, "the freed player of this key and URL")
+            #expect(await waitUntilEngine { player.avPlayer.currentTime().seconds < 0.5 }, "startMs 0 restarts it")
+            remount.close()
+        }
+
+        // SHOW-25
+        // Guards `player = nil` (with `lease = nil`) in `evicted()`: a showing evicted by a re-point, closing
+        // later, gives back nothing, so it never frees the hold the new showing took on the same key.
+        @Test("an old showing evicted by a re-point and closed later never frees the new showing's hold")
+        func evictedShowingClosingLaterKeepsTheNewHold() {
+            let pool = pool(size: 2)
+            let old = showing(pool), new = showing(pool)
+            old.show(VideoShowingSpec(url: url(0), key: "k"))
+            new.show(VideoShowingSpec(url: url(1), key: "k"))
+            #expect(old.player == nil, "the re-point evicted the old showing")
+            #expect(pool.heldKeys == ["k"])
+
+            old.close()
+
+            #expect(pool.heldKeys == ["k"], "the new showing still holds the key")
+            #expect(new.player != nil)
+            #expect(pool.heldPlayer(for: "k") === new.player)
+            new.close()
+            #expect(pool.heldKeys.isEmpty)
+        }
+
+        // SHOW-26
+        // Guards `player = nil` (with `lease = nil`) in `releaseLease`: closing a showing twice never gives back a hold a later
+        // showing took on the same key, though it got the very same (reused) player.
+        @Test("closing a showing twice never frees a later showing's hold on the reused player")
+        func closingTwiceNeverFreesALaterShowingsHold() throws {
+            let pool = pool(size: 2)
+            let first = showing(pool)
+            first.show(VideoShowingSpec(url: url(0), key: "k"))
+            let player = try #require(first.player)
+            first.close()
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(0), key: "k"))
+            #expect(second.player === player, "the freed player was reused")
+
+            first.close()
+
+            #expect(pool.heldKeys == ["k"])
+            #expect(pool.heldPlayer(for: "k") === second.player)
+            second.close()
+            #expect(pool.heldKeys.isEmpty)
         }
     }
 }
