@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+- One product: the range cache (`MediaRangeCacheStore`, `MediaResourceLoader`, `RangeFetchClient` and the rest) moves into the `DigiaVideoEngine` module, which is now the only SwiftPM product and pod. `DigiaMediaCache` (product, target, podspec) is gone; neither was published. Swift type names are unchanged, so consumers only swap `import DigiaMediaCache` for `import DigiaVideoEngine`.
+
+- Builds on Xcode 26.6 / Swift 6.3: the resource-loader delegate methods are public.
+- The cache key drops signing and expiry query parameters, the same list as Android (S3 `X-Amz-*`, CloudFront `Signature`/`Expires`/`Key-Pair-Id`/`Policy`, Azure SAS `sig`/`se`/`st`/`sp`/`sv`, GCS `GoogleAccessId`, `token`), so two signatures of one file share an entry. Every other parameter keeps its original encoding.
+- When the origin reports a different total length for an entry, its stored bytes are dropped before new ones are written, so a replaced file is never stitched to the old one.
+- Streams (HLS `.m3u8`, DASH `.mpd`, Smooth Streaming `.ism`/`.isml`, matched by path as Android does) and non-http(s) URLs bypass the cache.
+- An HTTP error status fails the loading request with `MediaResourceLoader.httpStatusErrorDomain` and the status as its code.
+- `MediaResourceLoader` is `Sendable`.
+- A loading request that starts at the next byte of a running fetch continues that fetch instead of fetching the bytes again. AVPlayer cancels its first to-end request part way through a first view and asks again from the byte it stopped at; that used to download the rest of the file twice. A cancelled request no longer cancels its fetch at once: the fetch keeps running for the requests still on it, and with none left it is cancelled after 2 s (or stops earlier at bytes already stored). The 2 s starts whenever the last reader leaves, whether it was cancelled or finished its window, so a fetch never runs on for nobody beyond that: an orphan costs at most 2 s more download, or less if its window ends sooner.
+- Fetches and readers are keyed by a counter instead of object addresses, so a cancellation queued for a finished fetch can't hit a newer one.
+- `MediaResourceLoader.cancelLoading(for:)` stops serving one player item. AVFoundation sends no `didCancel` for the requests of an item a player lets go, so before this the cache kept downloading such an item's file to its end. A player calls it when it drops or replaces an item; other items of the same URL keep loading. Additive: nothing changes until it is called.
+
 ## 1.0.0
 
 Initial release, split from `de_ios_core` without changing cache behavior.

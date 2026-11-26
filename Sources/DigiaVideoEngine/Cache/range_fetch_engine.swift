@@ -112,6 +112,12 @@ public final class URLSessionRangeFetchClient: RangeFetchClient, @unchecked Send
             bytes.task.cancel()
             throw URLError(.badServerResponse)
         }
+        // An error status is reported as itself, before the MIME gate (an error page is
+        // usually HTML), so the player item's error tells the caller what the server said.
+        guard (200 ..< 300).contains(http.statusCode) || http.statusCode == 416 else {
+            bytes.task.cancel()
+            throw NSError(domain: MediaResourceLoader.httpStatusErrorDomain, code: http.statusCode)
+        }
         let mimeType = http.mimeType
         guard isCacheable(mimeType: mimeType) else {
             bytes.task.cancel()

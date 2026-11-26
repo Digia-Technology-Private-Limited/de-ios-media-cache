@@ -1,6 +1,7 @@
+import AVFoundation
 import Foundation
 import Testing
-@testable import DigiaMediaCache
+@testable import DigiaVideoEngine
 
 // MARK: - Fakes
 
@@ -17,6 +18,8 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
     private var behaviors: [String: Behavior] = [:]
     private var calls: [(url: URL, range: Range<Int64>?)] = []
     private var delayNanoseconds: UInt64 = 0
+    private var chunkSize = 0
+    private var chunkDelayNanoseconds: UInt64 = 0
     private var failAllCalls = false
     private var observedCancellation = false
 
@@ -33,6 +36,13 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
         delayNanoseconds = nanoseconds
     }
 
+    /// Streams range bodies in `size`-byte chunks, one every `delayNanoseconds`, as a
+    /// network does, so a reader can be cancelled while a fetch is part way.
+    internal func setChunking(size: Int, delayNanoseconds: UInt64) {
+        chunkSize = size
+        chunkDelayNanoseconds = delayNanoseconds
+    }
+
     internal func enableFailAllCalls() {
         failAllCalls = true
     }
@@ -43,6 +53,10 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
 
     internal func recordedRanges() -> [Range<Int64>?] {
         calls.map(\.range)
+    }
+
+    private func noteCancellation() {
+        observedCancellation = true
     }
 
     internal func didObserveCancellation() -> Bool {
@@ -87,15 +101,37 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
         } else {
             slice = behavior.body
         }
+        let size = chunkSize
+        let pause = chunkDelayNanoseconds
         return RangeFetchResponse(
             contentType: behavior.contentType,
             totalLength: total,
             rangeSupported: true,
             chunks: AsyncThrowingStream { continuation in
-                if !slice.isEmpty {
-                    continuation.yield(slice)
+                guard size > 0 else {
+                    if !slice.isEmpty {
+                        continuation.yield(slice)
+                    }
+                    continuation.finish()
+                    return
                 }
-                continuation.finish()
+                let producer = Task {
+                    var start = 0
+                    while start < slice.count {
+                        do {
+                            try await Task.sleep(nanoseconds: pause)
+                        } catch {
+                            Task { await self.noteCancellation() }
+                            continuation.finish(throwing: error)
+                            return
+                        }
+                        let end = min(start + size, slice.count)
+                        continuation.yield(slice.subdata(in: start ..< end))
+                        start = end
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in producer.cancel() }
             }
         )
     }
@@ -295,6 +331,54 @@ struct MediaRangeCacheStoreTests {
         #expect(await fake.callCount() == 1)
     }
 
+    // CACHE-16
+    // Guards `byteRangeAccessSupported: result.rangeSupported` in `runFetch`: nothing is known before the
+    // first answer; a 206 records Range support, and a 200 sent despite the Range header records none.
+    @Test("the Range-support verdict is recorded from the responses")
+    func rangeSupportIsRecordedFromResponses() async throws {
+        let fake = FakeRangeFetchClient()
+        let supported = videoURL("ranged.mp4")
+        let ignored = videoURL("whole.mp4")
+        await fake.setBehavior(url: supported, body: patternBody(count: 256))
+        await fake.setBehavior(url: ignored, body: patternBody(count: 256), totalLength: 256, rangeSupported: false)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        #expect(await store.contentInfo(for: supported) == nil, "unknown before the first answer")
+
+        _ = try await store.read(url: supported, offset: 0, length: 64)
+        _ = try await store.read(url: ignored, offset: 0, length: 64)
+
+        #expect(await store.contentInfo(for: supported)?.byteRangeAccessSupported == true)
+        #expect(await store.contentInfo(for: ignored)?.byteRangeAccessSupported == false)
+    }
+
+    // CACHE-18
+    // Guards the reader's `leave` and the orphan timer's `fetch.task?.cancel()`: cancelling a warm returns
+    // to its caller at once, and with no reader left the upstream fetch it was waiting on is cancelled too.
+    @Test("cancelling a warm completes promptly and stops its fetch")
+    func cancellingAWarmCompletesPromptlyAndStopsItsFetch() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        await fake.setBehavior(url: url, body: patternBody(count: 256))
+        await fake.setDelay(60_000_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let warm = Task { try await store.warm(url: url, offset: 0, length: 64) }
+        #expect(await waitUntil { await fake.callCount() == 1 })
+        let cancelled = Date()
+        warm.cancel()
+        do {
+            _ = try await warm.value
+            Issue.record("a cancelled warm should throw")
+        } catch {
+            #expect(error is CancellationError)
+        }
+
+        #expect(Date().timeIntervalSince(cancelled) < 1, "the warm returned without waiting for the origin")
+        #expect(await waitUntil { await fake.didObserveCancellation() }, "the fetch itself was cancelled")
+    }
+
     @Test("cancelling a read cancels its fetch")
     func cancelledReadCancelsFetch() async throws {
         let fake = FakeRangeFetchClient()
@@ -313,7 +397,33 @@ struct MediaRangeCacheStoreTests {
         } catch {
             #expect(error is CancellationError)
         }
-        #expect(await fake.didObserveCancellation())
+        // With no reader left, the fetch is cancelled after the store's grace (2 s).
+        #expect(await waitUntil { await fake.didObserveCancellation() })
+    }
+
+    // Fails if a fetch whose last reader completes its window gets no orphan timer: the arm in
+    // `deliver` (R9-02). The cancelled reader's own `leave` arms a timer that the join cancels.
+    @Test("a fetch whose last reader completed is cancelled after the grace; the others keep reading")
+    func completedLastReaderLeavesNoRunawayFetch() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let body = patternBody(count: 4_000)
+        await fake.setBehavior(url: url, body: body)
+        await fake.setChunking(size: 100, delayNanoseconds: 100_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let toEnd = Task { try await store.read(url: url, offset: 0, length: nil) }
+        #expect(await waitUntil { await fake.callCount() == 1 })
+        let bounded = Task { try await store.read(url: url, offset: 0, length: 250) }
+        // Let the bounded read join, then drop the to-end reader.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        toEnd.cancel()
+
+        #expect(try await bounded.value == body.subdata(in: 0 ..< 250))
+        #expect(await fake.callCount() == 1)
+        // The whole file would take 4 s. With no reader left, the fetch stops after the 2 s grace.
+        #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 
     @Test("process-wide one store per folder")
@@ -388,5 +498,119 @@ struct MediaRangeCacheStoreTests {
     func mimeTypeMapsToUTI() {
         #expect(mediaCacheUTI(forMimeType: "video/mp4") == "public.mpeg-4")
         #expect(mediaCacheUTI(forMimeType: nil) == "public.data")
+    }
+
+    // Guards the signing filter in `mediaCacheIdentity(for:)`.
+    @Test("two signatures of the same URL share one entry")
+    func twoSignaturesShareOneEntry() async throws {
+        let fake = FakeRangeFetchClient()
+        let first = URL(string: "https://cdn.example.com/video.mp4?X-Amz-Signature=aaa&X-Amz-Expires=60")!
+        let second = URL(string: "https://cdn.example.com/video.mp4?X-Amz-Signature=bbb&X-Amz-Expires=90")!
+        let body = patternBody(count: 256)
+        await fake.setBehavior(url: first, body: body)
+        await fake.setBehavior(url: second, body: body)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = try await store.read(url: first, offset: 0, length: 64)
+        let replay = try await store.read(url: second, offset: 0, length: 64)
+
+        #expect(replay == body.subdata(in: 0 ..< 64))
+        #expect(await fake.callCount() == 1)
+
+        // Azure SAS: a re-signed URL usually differs in `st`/`sv` as well as `sig`.
+        let sasFirst = URL(string: "https://cdn.example.com/sas.mp4?sv=2021-08-06&st=2026-11-01T00%3A00Z&se=2026-11-02&sp=r&sig=aaa")!
+        let sasSecond = URL(string: "https://cdn.example.com/sas.mp4?sv=2022-11-02&st=2026-11-03T00%3A00Z&se=2026-11-04&sp=r&sig=bbb")!
+        await fake.setBehavior(url: sasFirst, body: body)
+        await fake.setBehavior(url: sasSecond, body: body)
+        _ = try await store.read(url: sasFirst, offset: 0, length: 64)
+        let sasReplay = try await store.read(url: sasSecond, offset: 0, length: 64)
+
+        #expect(sasReplay == body.subdata(in: 0 ..< 64))
+        #expect(await fake.callCount() == 2)
+    }
+
+    // Guards `resetIfTotalLengthChanged(to:)` in `fetchAndStore`.
+    @Test("a file replaced behind a new signature drops the old bytes")
+    func replacedFileDropsOldBytes() async throws {
+        let fake = FakeRangeFetchClient()
+        let first = URL(string: "https://cdn.example.com/video.mp4?sig=aaa")!
+        let second = URL(string: "https://cdn.example.com/video.mp4?sig=bbb")!
+        let old = patternBody(count: 256)
+        let new = Data(repeating: 0xEE, count: 300)
+        await fake.setBehavior(url: first, body: old)
+        await fake.setBehavior(url: second, body: new)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = try await store.read(url: first, offset: 0, length: 128)
+        let tail = try await store.read(url: second, offset: 128, length: 64)
+        let whole = try await store.read(url: second, offset: 0, length: 300)
+
+        #expect(tail == new.subdata(in: 128 ..< 192))
+        // The old 0..<128 is gone: the whole read is the new file, fetched again from 0.
+        #expect(whole == new)
+        #expect(await fake.recordedRanges().filter { $0?.lowerBound == 0 }.count == 2)
+    }
+
+    @Test("a query that selects different bytes keeps its own entry")
+    func contentQueryKeepsItsOwnEntry() {
+        let low = URL(string: "https://cdn.example.com/video.mp4?quality=low&token=a")!
+        let high = URL(string: "https://cdn.example.com/video.mp4?quality=high&token=a")!
+        #expect(mediaCacheKey(for: low) != mediaCacheKey(for: high))
+        // The kept query keeps its encoding: a server reading `+` as a space sees two files.
+        let encoded = URL(string: "https://cdn.example.com/video.mp4?q=a%2Bb&sig=1")!
+        let plus = URL(string: "https://cdn.example.com/video.mp4?q=a+b&sig=2")!
+        #expect(mediaCacheIdentity(for: encoded) == "https://cdn.example.com/video.mp4?q=a%2Bb")
+        #expect(mediaCacheKey(for: encoded) != mediaCacheKey(for: plus))
+    }
+
+    // Guards the stream path checks in `MediaResourceLoader.isCacheable(_:)`.
+    @Test("HLS bypasses the cache")
+    func hlsBypassesTheCache() {
+        let hls = URL(string: "https://cdn.example.com/live/index.m3u8?token=a")!
+        #expect(!MediaResourceLoader.isCacheable(hls))
+        #expect(!MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/dash/stream.mpd")!))
+        #expect(!MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/smooth/video.ism/Manifest")!))
+        #expect(MediaResourceLoader.isCacheable(URL(string: "https://cdn.example.com/video.mp4")!))
+        let item = MediaResourceLoader().playerItem(for: hls)
+        #expect((item?.asset as? AVURLAsset)?.url == hls)
+    }
+}
+
+// MARK: - HTTP status
+
+/// Answers every request with a 404 HTML page.
+private final class NotFoundProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("<html>not found</html>".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@Suite("Media range fetch client", .tags(.media, .unit))
+struct URLSessionRangeFetchClientTests {
+    // Guards the status check that runs before the MIME gate in `URLSessionRangeFetchClient.fetch`.
+    @Test("an HTTP error page fails with its status, not as unsupported markup")
+    func httpErrorFailsWithItsStatus() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NotFoundProtocol.self]
+        let client = URLSessionRangeFetchClient(session: URLSession(configuration: configuration))
+
+        do {
+            _ = try await client.fetch(url: URL(string: "https://cdn.example.com/missing.mp4")!, range: 0 ..< 2)
+            Issue.record("expected the fetch to fail")
+        } catch {
+            let nsError = error as NSError
+            #expect(nsError.domain == MediaResourceLoader.httpStatusErrorDomain)
+            #expect(nsError.code == 404)
+        }
     }
 }

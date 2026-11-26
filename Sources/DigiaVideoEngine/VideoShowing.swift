@@ -1,0 +1,493 @@
+import AVFoundation
+import Combine
+import Foundation
+
+/// What a `VideoShowing` shows: the inputs a video view passes on every update.
+public struct VideoShowingSpec: Equatable {
+    public var url: String
+    /// The pool key. Nil borrows under a key of the showing's own and discards its player when it
+    /// leaves (OD-15).
+    public var key: String?
+    public var priority: PoolPriority
+    public var loop: Bool
+    public var muted: Bool
+    /// The level when not muted, 0...1. Independent of `muted`.
+    public var volume: Float
+    /// Autoplay, or the surface's own play state (the story page, the rail card).
+    public var autoplay: Bool
+    /// On decoder busy at open, take another video's player (`VideoPlayerPool.replaceForDecoderBusy`);
+    /// false shows the still and takes nobody's.
+    public var replaceOnDecoderBusy: Bool
+    /// Where an opened player is put; nil keeps the pool's playhead, so a remount resumes.
+    public var startMs: Int64?
+    /// Whether something better than a spinner shows before the first frame (a usable still, or a
+    /// bare view whose caller draws its own). Only when not does the spinner come.
+    public var hasStill: Bool
+
+    public init(
+        url: String, key: String? = nil, priority: PoolPriority = .onScreen, loop: Bool = false,
+        muted: Bool = true, volume: Float = 1, autoplay: Bool = true, replaceOnDecoderBusy: Bool = true,
+        startMs: Int64? = nil, hasStill: Bool = false
+    ) {
+        self.url = url
+        self.key = key
+        self.priority = priority
+        self.loop = loop
+        self.muted = muted
+        self.volume = volume
+        self.autoplay = autoplay
+        self.replaceOnDecoderBusy = replaceOnDecoderBusy
+        self.startMs = startMs
+        self.hasStill = hasStill
+    }
+}
+
+/// Why a showing failed. Each SDK maps it to its own health cause.
+public enum VideoShowingFailure: Equatable, Sendable {
+    /// The URL is not usable; nothing was borrowed.
+    case invalidURL
+    case player(VideoFailure)
+}
+
+/// Where a showing is, the same five cases on every engine. `playing` and `paused` follow the
+/// player's rate.
+public enum VideoShowingState: Equatable {
+    /// In the pool's queue, on its still. Not produced since 2026-11-13: no showing waits (the
+    /// pool's queue is kept unused); kept so the five cases match the other engines.
+    case waiting
+    /// No player: borrowing, or on its still after its player was taken or its decoder was busy.
+    case pending
+    case playing(DigiaVideoPlayer)
+    case paused(DigiaVideoPlayer)
+    case failed(VideoShowingFailure)
+
+    public static func == (lhs: VideoShowingState, rhs: VideoShowingState) -> Bool {
+        switch (lhs, rhs) {
+        case (.waiting, .waiting), (.pending, .pending): return true
+        case let (.playing(a), .playing(b)), let (.paused(a), .paused(b)): return a === b
+        case let (.failed(a), .failed(b)): return a == b
+        default: return false
+        }
+    }
+}
+
+/// One video on screen, headless: everything a video view decides, so the view only draws
+/// (phase 3, `shared-video-showing-plan.md`). The rules, the same on every engine:
+///
+/// 1. `show` borrows under the key and rank; an unusable URL fails at once, with no borrow. A
+///    borrow always gets a player (no live-player ceiling, no queue).
+/// 2. Decoder busy before the item was ready (`VideoFailure.decoderBusy`): with
+///    `replaceOnDecoderBusy` the pool takes another video's player and this one plays on a new
+///    item, from where it was. Otherwise, or with nothing to take, the hold goes back and the
+///    still shows (`pending`), with no failed box and no `onFailure`.
+/// 3. Wants to play: autoplay or the user (`setPlaying`, or a play or pause from the native
+///    controls of a Stage-2 video, heard on the player's rate). The end of the video is not a pause.
+/// 4. No player after eviction (the pool's eviction observer: a replacement took it, or a
+///    re-point, R2-06c), or after decoder busy, or after the OS reclaimed the decoder of a ready
+///    item: the still shows and nothing is retried by itself. It borrows again only when shown
+///    again: `setPlaying(true)` (a tap, or autoplay turned on) or a new open. The playhead is
+///    kept (`takeResumeMs`, decision 2a). A plain update with the same spec does not borrow, so
+///    two videos never take turns taking each other's player.
+/// 5. Start: a Stage-2 video's kept playhead (taken, busy or reclaimed) wins over `startMs`, which
+///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
+/// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
+/// 7. `close` gives back the hold (or discards a player of its own key).
+/// 8. `setAppActive(false)` pauses what was playing; `true` resumes only that.
+/// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still.
+///
+/// Main actor only.
+@MainActor
+public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
+    @Published public private(set) var player: DigiaVideoPlayer?
+    @Published public private(set) var firstFrameShown = false
+    @Published public private(set) var failure: VideoShowingFailure?
+    @Published public private(set) var showSpinner = false
+    @Published public private(set) var state: VideoShowingState = .pending
+
+    /// Once per opened URL and holder, at the view's first frame (`frameShown`).
+    public var onFirstFrame: (() -> Void)?
+    /// The player at its first frame (the story reads its playhead).
+    public var onReady: ((DigiaVideoPlayer) -> Void)?
+    /// Played to the end without looping.
+    public var onEnded: (() -> Void)?
+    public var onFailure: ((VideoShowingFailure) -> Void)?
+    /// A showing that had a player is on its still without one: its player was taken, its decoder
+    /// was busy, or the OS reclaimed it. Matches Android `Listener.onGiveUp`.
+    public var onGiveUp: (() -> Void)?
+
+    public static let defaultSpinnerDelay: TimeInterval = 0.4
+
+    private let pool: VideoPlayerPool
+    private let spinnerDelay: TimeInterval
+    private var spec: VideoShowingSpec?
+    private var request: (key: String, url: URL, own: Bool)?
+    private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)?
+    /// Where the player was when decoder busy made the showing give it back; the next borrow
+    /// resumes there.
+    private var lostAtMs: Int64?
+    /// A decoder-busy replacement was already made for the current grant: a second busy shows the
+    /// still instead of taking another player.
+    private var replacedThisGrant = false
+    /// The current item reached `readyToPlay`: a decoder-busy failure after that is the OS
+    /// reclaiming the decoder, which never replaces.
+    private var itemWasReady = false
+    /// The pool key of this showing when the surface gives none (OD-15).
+    private let ownKey = "media-video-\(UUID().uuidString)"
+    private var statusObserver: NSKeyValueObservation?
+    private var rateObserver: NSKeyValueObservation?
+    private var spinnerTask: Task<Void, Never>?
+    /// A start seek waits for the item to be ready, or is on its way: the player starts once it
+    /// lands, so it never plays on from where the pool left it, nor from 0.
+    private var seekPending = false
+    private(set) var pendingStartMs: Int64?
+    private(set) var wantsPlaying = false
+    private var appPaused = false
+    private var resumeWhenActive = false
+
+    public init(pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay) {
+        self.pool = pool
+        self.spinnerDelay = spinnerDelay
+    }
+
+    /// Mount and update in one: a new URL or key closes the old showing and opens the new one;
+    /// otherwise the spec's loop, mute, volume and autoplay apply to the player held.
+    public func show(_ spec: VideoShowingSpec) {
+        guard let old = self.spec, old.url == spec.url, old.key == spec.key else {
+            open(spec)
+            return
+        }
+        self.spec = spec
+        if old.loop != spec.loop { player?.setLooping(spec.loop) }
+        if old.volume != spec.volume || old.muted != spec.muted {
+            player?.setVolume(spec.volume)
+            player?.setMuted(spec.muted)
+        }
+        if old.autoplay != spec.autoplay { setPlaying(spec.autoplay) }
+    }
+
+    /// The view drew the player's first frame.
+    public func frameShown() {
+        guard !firstFrameShown, failure == nil, let player else { return }
+        firstFrameShown = true
+        showSpinner = false
+        spinnerTask?.cancel()
+        onFirstFrame?()
+        onReady?(player)
+    }
+
+    public func setPlaying(_ playing: Bool) {
+        wantsPlaying = playing
+        defer { refreshState() }
+        // A still asked to play is shown again: it borrows (rule 4).
+        if playing, player == nil, failure == nil {
+            attemptBorrow()
+            return
+        }
+        guard let player, failure == nil else { return }
+        if appPaused {
+            resumeWhenActive = playing
+            player.pause()
+            return
+        }
+        if playing, seekPending { return }
+        if playing { player.play() } else { player.pause() }
+    }
+
+    /// The app resigned or became active. Going inactive pauses what is playing, or about to play
+    /// once its start seek lands; coming back plays only that.
+    public func setAppActive(_ active: Bool) {
+        if !active {
+            guard !appPaused else { return }
+            appPaused = true
+            resumeWhenActive = (player?.avPlayer.rate ?? 0) > 0 || (seekPending && wantsPlaying)
+            player?.pause()
+        } else {
+            guard appPaused else { return }
+            appPaused = false
+            let resume = resumeWhenActive
+            resumeWhenActive = false
+            if resume { setPlaying(true) }
+        }
+    }
+
+    /// The view left: gives the player back (or discards one of the showing's own key).
+    public func close() {
+        reset()
+        appPaused = false
+        resumeWhenActive = false
+    }
+
+    // MARK: - Private
+
+    /// Ends the current showing but keeps the app's background state, so a new URL or key shown
+    /// while inactive stays paused until `setAppActive(true)`.
+    private func reset() {
+        releasePlayer()
+        spec = nil
+        firstFrameShown = false
+        failure = nil
+        showSpinner = false
+        refreshState()
+    }
+
+    private func refreshState() {
+        let next: VideoShowingState
+        if let failure {
+            next = .failed(failure)
+        } else if let player {
+            next = player.avPlayer.rate != 0 ? .playing(player) : .paused(player)
+        } else {
+            next = .pending
+        }
+        if next != state { state = next }
+    }
+
+    private func open(_ spec: VideoShowingSpec) {
+        reset()
+        self.spec = spec
+        guard let url = mediaUsableURL(spec.url) else {
+            fail(.invalidURL)
+            return
+        }
+        wantsPlaying = spec.autoplay
+        request = (spec.key ?? ownKey, url, spec.key == nil)
+        attemptBorrow()
+    }
+
+    private func attemptBorrow() {
+        guard let spec, let request, lease == nil, player == nil else { return }
+        defer { refreshState() }
+        let player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
+        let eviction = pool.observeEviction(of: request.key) { [weak self] in self?.evicted() }
+        lease = (request.key, spec.priority, eviction, request.own)
+        player.add(observer: self)
+        // The volume first: setting it clears a mute.
+        player.setVolume(spec.volume)
+        player.setMuted(spec.muted)
+        player.setLooping(spec.loop)
+        replacedThisGrant = false
+        let lost = lostAtMs
+        lostAtMs = nil
+        let taken = pool.takeKeptMs(for: request.key, player: player)
+        let idle = pool.takeResumeMs(for: request.key, player: player)
+        // A story page always restarts: it ignores a kept playhead. A Stage-2 video comes back
+        // where it was taken or stopped, which beats its own start; a plain remount follows it.
+        let resume = spec.priority.isStage1 ? spec.startMs ?? idle : taken ?? lost ?? spec.startMs ?? idle
+        if let start = resume {
+            seekPending = true
+            pendingStartMs = max(start, 0)
+        }
+        if let item = player.avPlayer.currentItem { watch(item) }
+        watchRate(of: player.avPlayer)
+        self.player = player
+        seekToStartIfReady()
+        setPlaying(wantsPlaying)
+        if !spec.hasStill {
+            let delay = spinnerDelay
+            spinnerTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard let self, !Task.isCancelled, !self.firstFrameShown, self.failure == nil else { return }
+                self.showSpinner = true
+            }
+        }
+    }
+
+    private func seekToStartIfReady() {
+        guard let video = player, let startMs = pendingStartMs, video.avPlayer.currentItem?.status == .readyToPlay
+        else { return }
+        pendingStartMs = nil
+        video.avPlayer.seek(
+            to: CMTime(value: startMs, timescale: 1_000), toleranceBefore: .zero, toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player === video, self.seekPending else { return }
+                self.seekPending = false
+                self.setPlaying(self.wantsPlaying)
+            }
+        }
+    }
+
+    private func releasePlayer() {
+        releaseLease()
+        request = nil
+        lostAtMs = nil
+    }
+
+    /// Gives the hold back (or discards a player of the showing's own key) but keeps the request,
+    /// so the showing can borrow again when shown again.
+    private func releaseLease() {
+        let leaving = player
+        leaving?.remove(observer: self)
+        unwatch()
+        if let lease {
+            pool.removeEvictionObserver(lease.eviction, for: lease.key)
+            if let leaving {
+                if lease.own {
+                    leaving.pause()
+                    pool.discard(key: lease.key, player: leaving)
+                } else {
+                    pool.giveBack(key: lease.key, player: leaving, priority: lease.priority)
+                }
+            }
+        }
+        lease = nil
+        player = nil
+        seekPending = false
+        pendingStartMs = nil
+        itemWasReady = false
+    }
+
+    private func watch(_ item: AVPlayerItem) {
+        itemWasReady = false
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            guard item.status == .readyToPlay else { return }
+            Task { @MainActor in
+                guard let self, self.player?.avPlayer.currentItem === item else { return }
+                self.itemWasReady = true
+                self.seekToStartIfReady()
+            }
+        }
+    }
+
+    /// A play or pause from the native controls sets the play intent (decision 2b). Read on the
+    /// next turn, so the pool's own pause of a player it takes back is not heard. The drop to 0 at
+    /// the end of the item is not a pause.
+    private func watchRate(of player: AVPlayer) {
+        rateObserver = player.observe(\.rate, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in
+                guard let self, self.player?.avPlayer === player else { return }
+                self.refreshState()
+                guard self.failure == nil, !self.seekPending,
+                      self.spec?.priority.isStage1 == false else { return }
+                let playing = player.rate != 0
+                if !playing, VideoPlayerPool.isFinished(player) { return }
+                self.wantsPlaying = playing
+            }
+        }
+    }
+
+    private func unwatch() {
+        rateObserver?.invalidate()
+        rateObserver = nil
+        spinnerTask?.cancel()
+        spinnerTask = nil
+        statusObserver?.invalidate()
+        statusObserver = nil
+    }
+
+    /// The pool took the player back, or re-pointed it for another holder: the still shows again,
+    /// and the showing borrows again only when shown again (rule 4).
+    private func evicted() {
+        player?.remove(observer: self)
+        unwatch()
+        if let lease { pool.removeEvictionObserver(lease.eviction, for: lease.key) }
+        lease = nil
+        player = nil
+        seekPending = false
+        pendingStartMs = nil
+        itemWasReady = false
+        firstFrameShown = false
+        showSpinner = false
+        refreshState()
+        onGiveUp?()
+    }
+
+    /// Decoder busy (rule 2): before the item was ready, replace by the spec's prop; otherwise, or
+    /// with nothing to take, give the hold back and show the still, keeping the playhead.
+    private func decoderBusy(_ player: DigiaVideoPlayer) {
+        guard let spec, let lease else { return }
+        let time = player.avPlayer.currentTime()
+        let playhead: Int64? = !VideoPlayerPool.isFinished(player.avPlayer) && time.isNumeric && time.seconds > 0
+            ? Int64(time.seconds * 1_000) : nil
+        let resumeAt = pendingStartMs ?? playhead
+        var reported = false
+        if !itemWasReady, !replacedThisGrant, spec.replaceOnDecoderBusy {
+            replacedThisGrant = true
+            reported = true
+            if let fresh = pool.replaceForDecoderBusy(key: lease.key, priority: lease.priority, replace: true) {
+                // The same player on a new item of the same URL.
+                statusObserver?.invalidate()
+                if let start = resumeAt {
+                    seekPending = true
+                    pendingStartMs = start
+                }
+                if let item = fresh.avPlayer.currentItem { watch(item) }
+                seekToStartIfReady()
+                setPlaying(wantsPlaying)
+                return
+            }
+        }
+        if !reported { pool.reportDecoderBusy(replaced: false) }
+        releaseLease()
+        lostAtMs = resumeAt
+        firstFrameShown = false
+        showSpinner = false
+        refreshState()
+        onGiveUp?()
+    }
+
+    private func fail(_ cause: VideoShowingFailure) {
+        guard failure == nil else { return }
+        failure = cause
+        showSpinner = false
+        spinnerTask?.cancel()
+        // A failed showing plays nothing: its player goes back now, so a waiter starts (OD-24).
+        releasePlayer()
+        refreshState()
+        onFailure?(cause)
+    }
+
+    // MARK: - DigiaVideoPlayerObserver
+
+    public func videoPlayer(_ player: DigiaVideoPlayer, didFail failure: VideoFailure, error: Error?) {
+        guard player === self.player else { return }
+        if failure == .decoderBusy {
+            decoderBusy(player)
+            return
+        }
+        fail(.player(failure))
+    }
+
+    public func videoPlayerDidEnd(_ player: DigiaVideoPlayer) {
+        guard player === self.player else { return }
+        onEnded?()
+    }
+
+}
+
+/// A rail card's player handed to the story viewer: one `.onScreen` hold the viewer's page takes
+/// over, so the player is never freed or reused in between. `release` gives that hold back.
+@MainActor
+public final class StoryHandover {
+    public let key: String
+    public let player: DigiaVideoPlayer
+    private let pool: VideoPlayerPool
+    private var released = false
+
+    init(key: String, player: DigiaVideoPlayer, pool: VideoPlayerPool) {
+        self.key = key
+        self.player = player
+        self.pool = pool
+    }
+
+    public func release() {
+        guard !released else { return }
+        released = true
+        pool.giveBack(key: key, player: player, priority: .onScreen)
+    }
+}
+
+/// The handover a tap on a rail card starts: only a video card that is playing and holds its
+/// player hands it over; any other tap opens the viewer fresh. `url` is nil for a card that is
+/// not a usable video.
+@MainActor
+public func storyRailHandover(url: URL?, playing: Bool, key: String, pool: VideoPlayerPool) -> StoryHandover? {
+    guard playing, let url, let held = pool.heldPlayer(for: key) else { return nil }
+    let player = pool.borrow(key: key, url: url, priority: .onScreen)
+    guard player === held else {
+        // Not the card's player any more (re-pointed): nothing to hand over.
+        pool.giveBack(key: key, player: player, priority: .onScreen)
+        return nil
+    }
+    return StoryHandover(key: key, player: player, pool: pool)
+}
