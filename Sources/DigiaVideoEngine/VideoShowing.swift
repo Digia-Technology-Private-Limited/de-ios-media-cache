@@ -101,9 +101,15 @@ public enum VideoShowingState: Equatable {
 ///    another, or is refused it, has its player muted and gets `onMutedByOther`. A story page and
 ///    a change the user made (a level written by the controls, an update that turned the sound on)
 ///    claim it as the user's choice and take it from anyone; anything else (a mount, autoplay, a
-///    resume) is authored and never takes it from a user's choice. A showing's own level writes
-///    are never taken for the user's. The sound is let go when the player stops being audible or
-///    playing, or is given back.
+///    resume) is authored and never takes it from a user's choice. A play from the view's own
+///    controls (`userPlay`) is the user's too. A showing's own level writes are never taken for
+///    the user's. The sound is let go when the player stops being audible or playing, or is given
+///    back, or while the player has waited for data for `stallReleaseDelay` (it is taken again,
+///    for the same reason, when it plays on). A player whose item has no audio track is never
+///    audible. When the sound moves to another showing of the same player (a story's next page, a
+///    replay, a rail card's handover) nothing is muted: the sound goes on there. A showing that
+///    gives its player up while another showing of it still plays it audibly hands the sound to
+///    that one.
 ///
 /// Main actor only.
 @MainActor
@@ -130,9 +136,12 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public var onMutedByOther: (() -> Void)?
 
     public static let defaultSpinnerDelay: TimeInterval = 0.4
+    /// How long an owner may wait for data before it gives the sound back (rule 10).
+    public static let defaultStallReleaseDelay: TimeInterval = 3
 
     private let pool: VideoPlayerPool
     private let spinnerDelay: TimeInterval
+    private let stallReleaseDelay: TimeInterval
     private var spec: VideoShowingSpec?
     private var request: (key: String, url: URL, own: Bool)?
     private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)?
@@ -151,6 +160,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The pool key of this showing when the surface gives none (OD-15).
     private let ownKey = "media-video-\(UUID().uuidString)"
     private var statusObserver: NSKeyValueObservation?
+    private var tracksObserver: NSKeyValueObservation?
     private var rateObserver: NSKeyValueObservation?
     private var spinnerTask: Task<Void, Never>?
     /// A start seek waits for the item to be ready, or is on its way: the player starts once it
@@ -162,6 +172,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private var resumeWhenActive = false
     /// This showing owns the pool's sound.
     private(set) var ownsSound = false
+    /// The user played (`userPlay`) and the sound that play makes is not claimed yet: the player
+    /// starts a moment later, when its item is ready.
+    private var userPlayed = false
+    /// The owner waited for data for `stallReleaseDelay` and gave the sound back, for this reason,
+    /// until it plays again.
+    private var stallReleasedReason: SoundOwner.Reason?
+    private var stallTask: Task<Void, Never>?
     /// What the pool's `SoundOwner` holds for this showing (the showing itself is not a public
     /// `SoundClaimant`).
     private lazy var soundClaim = SoundClaim(self)
@@ -169,12 +186,16 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private final class SoundClaim: SoundClaimant {
         private(set) weak var showing: VideoShowing?
         init(_ showing: VideoShowing) { self.showing = showing }
-        func soundTaken() { showing?.soundTaken() }
+        func soundTaken(by newOwner: SoundClaimant) { showing?.soundTaken(by: newOwner) }
     }
 
-    public init(pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay) {
+    public init(
+        pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay,
+        stallReleaseDelay: TimeInterval = VideoShowing.defaultStallReleaseDelay
+    ) {
         self.pool = pool
         self.spinnerDelay = spinnerDelay
+        self.stallReleaseDelay = stallReleaseDelay
     }
 
     /// Mount and update in one: a new URL or key closes the old showing and opens the new one;
@@ -206,10 +227,26 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     public func setPlaying(_ playing: Bool) {
+        applyPlaying(playing, byUser: false)
+    }
+
+    /// A play from the view's own controls (a tap on the still of a video that lost its player, the
+    /// floater joining it again): a person's action, so the sound it makes is theirs (rule 10).
+    public func userPlay() {
+        applyPlaying(true, byUser: true)
+    }
+
+    /// A pause from the view's own controls.
+    public func userPause() {
+        applyPlaying(false, byUser: true)
+    }
+
+    private func applyPlaying(_ playing: Bool, byUser: Bool) {
         wantsPlaying = playing
+        if !playing { userPlayed = false } else if byUser { userPlayed = true }
         defer {
             refreshState()
-            syncSound()
+            syncSound(userAction: byUser && playing)
         }
         // A still asked to play is shown again: it borrows (rule 4).
         if playing, player == nil, failure == nil {
@@ -353,7 +390,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// so the showing can borrow again when shown again.
     private func releaseLease() {
         let leaving = player
-        releaseSound()
+        releaseSound(handingOver: true)
+        forgetPlayState()
         leaving?.remove(observer: self)
         unwatch()
         if let lease {
@@ -376,12 +414,22 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func watch(_ item: AVPlayerItem) {
         itemWasReady = false
+        statusObserver?.invalidate()
+        tracksObserver?.invalidate()
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .readyToPlay else { return }
             Task { @MainActor in
                 guard let self, self.player?.avPlayer.currentItem === item else { return }
                 self.itemWasReady = true
                 self.seekToStartIfReady()
+            }
+        }
+        // A video that has sound can take it once its tracks are known. A stream may list them only after
+        // it plays, when no other change would bring the showing back to the sound.
+        tracksObserver = item.observe(\.tracks, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player?.avPlayer.currentItem === item else { return }
+                self.syncSound()
             }
         }
     }
@@ -397,7 +445,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             Task { @MainActor in
                 guard let self, self.player?.avPlayer === player else { return }
                 self.refreshState()
-                self.syncSound()
+                self.timeControlChanged(stalled: player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
                 guard self.failure == nil, !self.seekPending, !self.appPaused,
                       self.spec?.priority.isStage1 == false else { return }
                 let playing = player.timeControlStatus != .paused
@@ -414,12 +462,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         spinnerTask = nil
         statusObserver?.invalidate()
         statusObserver = nil
+        tracksObserver?.invalidate()
+        tracksObserver = nil
     }
 
     /// The pool took the player back, or re-pointed it for another holder: the still shows again,
     /// and the showing borrows again only when shown again (rule 4).
     private func evicted() {
         releaseSound()
+        forgetPlayState()
         player?.remove(observer: self)
         unwatch()
         if let lease { pool.removeEvictionObserver(lease.eviction, for: lease.key) }
@@ -521,36 +572,87 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     /// Claims the sound when the player is audible and plays, and lets it go when it is not
-    /// (rule 10). `userAction`: the change that led here is the user's.
-    private func syncSound(userAction: Bool = false) {
-        let audible = failure == nil
-            && player.map { $0.isAudible && $0.avPlayer.timeControlStatus != .paused } == true
+    /// (rule 10). `userAction`: the change that led here is the user's. `keeping`: the reason the
+    /// sound was held for, when it is handed on or taken again after a stall.
+    private func syncSound(userAction: Bool = false, keeping held: SoundOwner.Reason? = nil) {
+        let audible = failure == nil && stallReleasedReason == nil
+            && player.map { $0.isAudible && $0.hasAudioTrack && $0.avPlayer.timeControlStatus != .paused } == true
         guard audible else {
             releaseSound()
             return
         }
         // An owner asked again by the user keeps the sound, now as the user's choice.
         guard !ownsSound || userAction else { return }
-        let reason: SoundOwner.Reason = userAction || spec?.priority == .viewerPage ? .user : .authored
+        let reason: SoundOwner.Reason =
+            userAction || userPlayed || held == .user || spec?.priority == .viewerPage ? .user : .authored
         if pool.sound.claim(soundClaim, reason: reason) {
             ownsSound = true
+            userPlayed = false
         } else {
             silencePlayer()
             onMutedByOther?()
         }
     }
 
-    private func releaseSound() {
+    /// Lets go of the sound. `handingOver`: this showing gives its player up (close, a failure,
+    /// decoder busy). Another showing of that player that still plays it audibly takes the sound
+    /// first, for the reason it was held for, so it never goes free for another video to take.
+    private func releaseSound(handingOver: Bool = false) {
         guard ownsSound else { return }
+        if handingOver, let player, let held = pool.sound.heldReason {
+            for case let other as VideoShowing in player.liveObservers where other !== self && other.player === player {
+                other.syncSound(keeping: held)
+                if !ownsSound { return }
+            }
+        }
         ownsSound = false
         pool.sound.release(soundClaim)
     }
 
-    /// Another claimant took the sound: this showing's player goes quiet.
-    private func soundTaken() {
+    /// Another claimant took the sound: this showing's player goes quiet, unless the new owner holds
+    /// this very player (a story's next page, a replay, a rail card's handover): the sound goes on
+    /// there, so nothing here is muted or reported.
+    private func soundTaken(by newOwner: SoundClaimant) {
         ownsSound = false
+        if let player, (newOwner as? SoundClaim)?.showing?.player === player { return }
         silencePlayer()
         onMutedByOther?()
+    }
+
+    /// The player's `timeControlStatus` changed (`stalled`: it is waiting for data). Internal for a
+    /// test. A stall that lasts `stallReleaseDelay` gives the sound back; a shorter one keeps it.
+    func timeControlChanged(stalled: Bool) {
+        stallTask?.cancel()
+        stallTask = nil
+        if let reason = stallReleasedReason, !stalled {
+            // It plays on: it takes the sound again, for the reason it gave it up with.
+            stallReleasedReason = nil
+            syncSound(keeping: reason)
+            return
+        }
+        syncSound()
+        guard stalled, ownsSound else { return }
+        let delay = stallReleaseDelay
+        stallTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.stallTimedOut()
+        }
+    }
+
+    private func stallTimedOut() {
+        stallTask = nil
+        guard ownsSound, let reason = pool.sound.heldReason else { return }
+        stallReleasedReason = reason
+        releaseSound()
+    }
+
+    /// The player is let go: no stall or user play carries over to the next one.
+    private func forgetPlayState() {
+        stallTask?.cancel()
+        stallTask = nil
+        stallReleasedReason = nil
+        userPlayed = false
     }
 
     /// Mutes the held player as the showing's own write. Not when another showing of the same

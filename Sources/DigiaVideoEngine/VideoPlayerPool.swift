@@ -391,7 +391,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
         if let nextIn { scheduleTrim(after: nextIn) }
     }
 
-    /// Destroys every player, held or free. Later give-backs are no-ops.
+    /// Destroys every player, held or free. Later give-backs are no-ops. Nobody owns the sound
+    /// after it, so the audio session goes back to the host's.
     @MainActor
     public func release() {
         holders.values.forEach { destroy($0.player) }
@@ -399,6 +400,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         holders.removeAll()
         free.removeAll()
         evictedResume.removeAll()
+        sound.releaseAll()
     }
 
     deinit {

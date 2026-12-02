@@ -7,9 +7,13 @@ import Foundation
 /// - First borrow: a session still at the system default (`.soloAmbient`, the host never chose)
 ///   becomes `.ambient`, so Digia videos that are muted mix with other apps' audio and follow the
 ///   Silent switch. A category the host chose is left alone.
-/// - The sound gets an owner: the category in force is remembered (once) and the session becomes
-///   `.playback`, active, so the audible video plays whatever the Silent switch says.
-/// - The sound has no owner: the remembered category, mode and options are put back.
+/// - The sound gets an owner and the session is `.ambient` or `.soloAmbient` (the default, or what
+///   Digia set): that setting is remembered and the session becomes `.playback`, active, so the
+///   audible video plays whatever the Silent switch says. Any other category is the host's own
+///   choice of how its app plays sound (`.playback`, `.playAndRecord`, `.multiRoute`, `.record`):
+///   nothing is changed or remembered.
+/// - The sound has no owner: the remembered setting is put back, but only while the session is still
+///   what Digia set. If the host changed it meanwhile, it is left as the host has it.
 ///
 /// An interruption (another app, a call) pauses the `AVPlayer`, which ends its showing's
 /// ownership, which comes back here. Every session call is best effort: a failure changes nothing
@@ -41,6 +45,9 @@ final class SoundSession {
         )
     }
 
+    /// What Digia sets while one of its videos is audible.
+    private static let audible = Setting(category: .playback, mode: .default, options: [])
+
     var operations: Operations
     private var prepared = false
     private var remembered: Setting?
@@ -60,12 +67,14 @@ final class SoundSession {
     /// `SoundOwner.onOwnerChanged`.
     func ownerChanged(hasOwner: Bool) {
         if hasOwner {
-            if remembered == nil { remembered = operations.current() }
-            operations.apply(Setting(category: .playback, mode: .default, options: []))
+            let current = operations.current()
+            guard current.category == .ambient || current.category == .soloAmbient else { return }
+            remembered = current
+            operations.apply(Self.audible)
             operations.activate()
         } else if let previous = remembered {
             remembered = nil
-            operations.apply(previous)
+            if operations.current() == Self.audible { operations.apply(previous) }
         }
     }
 }

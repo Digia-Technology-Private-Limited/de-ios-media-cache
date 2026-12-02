@@ -142,6 +142,9 @@ public final class DigiaVideoPlayer {
         observers.removeAll()
     }
 
+    /// The observers still alive: the holders of this player (a floater and its joined view).
+    var liveObservers: [DigiaVideoPlayerObserver] { observers.compactMap(\.value) }
+
     /// Calls `body` for each observer and the owner, on a copy, so an observer may add or remove
     /// inside it. An owner also added as an observer is called once.
     private func notify(_ body: (DigiaVideoPlayerObserver) -> Void) {
@@ -341,8 +344,15 @@ public final class DigiaVideoPlayer {
     /// Playing or waiting to play, as `videoPlayer(_:isPlaying:)` reports it.
     public var isPlaying: Bool { avPlayer.timeControlStatus != .paused }
 
-    /// Not muted and above volume 0: it makes sound whenever it plays.
+    /// Not muted and above volume 0: it makes sound whenever it plays (if its item has any sound,
+    /// `hasAudioTrack`).
     public var isAudible: Bool { !avPlayer.isMuted && avPlayer.volume > 0 }
+
+    /// The current item has an enabled audio track. False until the item is ready, since its
+    /// tracks are not known before: a video that cannot make sound must not take it.
+    public var hasAudioTrack: Bool {
+        avPlayer.currentItem?.tracks.contains { $0.isEnabled && $0.assetTrack?.mediaType == .audio } ?? false
+    }
 
     // MARK: - Test seams
 

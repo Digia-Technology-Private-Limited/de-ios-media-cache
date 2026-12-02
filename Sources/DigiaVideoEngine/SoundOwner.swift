@@ -3,9 +3,9 @@ import Foundation
 /// Something that can hold the sound: it is told when another claimant takes it.
 @MainActor
 public protocol SoundClaimant: AnyObject {
-    /// Another claimant took the sound. Called after the new owner is set, so asking `SoundOwner`
-    /// from inside it already sees the new owner.
-    func soundTaken()
+    /// `newOwner` took the sound. Called after the new owner is set, so asking `SoundOwner` from
+    /// inside it already sees the new owner.
+    func soundTaken(by newOwner: SoundClaimant)
 }
 
 /// Which Digia video makes sound: at most one at a time (`VideoPlayerPool.sound`). A video that
@@ -18,8 +18,9 @@ public protocol SoundClaimant: AnyObject {
 ///   instead, and the claimant stays muted.
 ///
 /// The owner is held until it calls `release`, so a claimant must release when it stops being
-/// audible or lets go of its player. Main thread only. Never throws; claimants are compared by
-/// identity.
+/// audible or lets go of its player. It is held weakly: a claimant that is gone counts as no owner,
+/// so the sound is never kept by something that cannot release it. Main thread only. Never throws;
+/// claimants are compared by identity.
 @MainActor
 public final class SoundOwner {
     public enum Reason: Sendable, Equatable {
@@ -29,8 +30,11 @@ public final class SoundOwner {
         case authored
     }
 
-    private var owner: SoundClaimant?
+    private weak var owner: SoundClaimant?
     private var reason: Reason = .authored
+    /// `onOwnerChanged(true)` was sent and `false` was not yet: a weak owner that is gone says
+    /// nothing by itself.
+    private var announced = false
     private var ownWrites = 0
 
     /// Called when the sound goes from nobody to somebody (`true`) and back (`false`), and only
@@ -41,12 +45,16 @@ public final class SoundOwner {
         self.onOwnerChanged = onOwnerChanged
     }
 
-    public var hasOwner: Bool { owner != nil }
+    public var hasOwner: Bool {
+        dropGoneOwner()
+        return owner != nil
+    }
 
     /// Asks for the sound. True when `claimant` owns it afterwards. A claimant that already owns it
     /// keeps it, and a `.user` claim then makes it a `.user` ownership.
     @discardableResult
     public func claim(_ claimant: SoundClaimant, reason: Reason) -> Bool {
+        dropGoneOwner()
         if owner === claimant {
             if reason == .user { self.reason = .user }
             return true
@@ -54,6 +62,7 @@ public final class SoundOwner {
         guard let previous = owner else {
             owner = claimant
             self.reason = reason
+            announced = true
             onOwnerChanged?(true)
             return true
         }
@@ -61,7 +70,7 @@ public final class SoundOwner {
         // The new owner first: the previous one's reaction may ask who owns the sound.
         owner = claimant
         self.reason = reason
-        previous.soundTaken()
+        previous.soundTaken(by: claimant)
         return true
     }
 
@@ -69,6 +78,20 @@ public final class SoundOwner {
     public func release(_ claimant: SoundClaimant) {
         guard owner === claimant else { return }
         owner = nil
+        announced = false
+        onOwnerChanged?(false)
+    }
+
+    /// The pool is torn down: nobody owns the sound any more, whoever held it.
+    func releaseAll() {
+        owner = nil
+        dropGoneOwner()
+    }
+
+    /// An owner that has gone (its showing was deallocated without releasing) is no owner.
+    private func dropGoneOwner() {
+        guard announced, owner == nil else { return }
+        announced = false
         onOwnerChanged?(false)
     }
 
@@ -76,6 +99,9 @@ public final class SoundOwner {
 
     /// The owner, for a showing to tell whether it shares its player with it.
     var currentOwner: SoundClaimant? { owner }
+
+    /// Why the owner holds the sound; nil when nobody does.
+    var heldReason: Reason? { owner == nil ? nil : reason }
 
     /// A showing is writing a player's volume or mute itself: no showing of this pool takes the
     /// change for the user's. Shared by all of them, because two showings can hold one player (a

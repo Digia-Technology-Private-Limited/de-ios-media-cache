@@ -13,12 +13,15 @@ private final class FakeClaimant: SoundClaimant {
     private(set) var taken = 0
     /// Who owned the sound when this claimant was told it lost it.
     private(set) var ownerWhenTold: SoundClaimant?
+    /// Who it was told took the sound.
+    private(set) var takenBy: SoundClaimant?
     private let sound: SoundOwner
 
     init(_ sound: SoundOwner) { self.sound = sound }
 
-    func soundTaken() {
+    func soundTaken(by newOwner: SoundClaimant) {
         taken += 1
+        takenBy = newOwner
         ownerWhenTold = sound.currentOwner
     }
 }
@@ -42,8 +45,8 @@ extension EngineTests {
             #expect(changes == [true])
         }
 
-        // Fails if: `previous.soundTaken()` is not called, is called before `owner = claimant`, or the
-        // hook fires on a hand-over (changes would be [true, false, true]).
+        // Fails if: `previous.soundTaken(by:)` is not called, is called before `owner = claimant`, is not
+        // given the claimant, or the hook fires on a hand-over (changes would be [true, false, true]).
         @Test("an authored claim takes the sound from an authored owner, which is told after the new owner is set")
         func authoredTakesFromAuthored() {
             let sound = SoundOwner()
@@ -57,6 +60,7 @@ extension EngineTests {
             #expect(sound.currentOwner === b)
             #expect(a.taken == 1)
             #expect(a.ownerWhenTold === b, "the new owner is already set when the old one is told")
+            #expect(a.takenBy === b, "and it is told who took the sound")
             #expect(b.taken == 0)
             #expect(changes == [true], "a hand-over is not a transition")
         }
@@ -125,6 +129,41 @@ extension EngineTests {
             #expect(changes == [true], "a re-claim is no transition")
             #expect(a.taken == 0)
         }
+
+        // Fails if: `dropGoneOwner()` is dropped from `claim`, or `owner` is held strongly again: a user's
+        // owner that is gone would refuse an authored claim for good (or the hook would hear `true` twice).
+        @Test("a claim finds the sound free when its owner is gone, and the hook hears the end first")
+        func claimOverGoneOwner() {
+            let sound = SoundOwner()
+            var changes: [Bool] = []
+            sound.onOwnerChanged = { changes.append($0) }
+            var gone: FakeClaimant? = FakeClaimant(sound)
+            sound.claim(gone!, reason: .user)
+            gone = nil
+            let next = FakeClaimant(sound)
+
+            #expect(sound.claim(next, reason: .authored), "a vanished user's choice does not refuse it")
+
+            #expect(sound.currentOwner === next)
+            #expect(changes == [true, false, true])
+        }
+
+        // Fails if: `dropGoneOwner()` is dropped from `hasOwner`: the audio session would stay playback
+        // until some later claim noticed.
+        @Test("asking whether the sound has an owner notices a gone one and tells the hook")
+        func hasOwnerNoticesGoneOwner() {
+            let sound = SoundOwner()
+            var changes: [Bool] = []
+            sound.onOwnerChanged = { changes.append($0) }
+            var gone: FakeClaimant? = FakeClaimant(sound)
+            sound.claim(gone!, reason: .authored)
+            gone = nil
+
+            #expect(!sound.hasOwner)
+            #expect(!sound.hasOwner)
+
+            #expect(changes == [true, false], "once")
+        }
     }
 
     @MainActor
@@ -152,6 +191,9 @@ extension EngineTests {
         static let playback = SoundSession.Setting(category: .playback, mode: .default, options: [])
         /// A host that chose its own session.
         static let hostChoice = SoundSession.Setting(category: .playback, mode: .moviePlayback, options: [.mixWithOthers])
+        static let playAndRecord = SoundSession.Setting(category: .playAndRecord, mode: .videoChat, options: [.defaultToSpeaker])
+        /// An ambient session with a mode and options of its own.
+        static let ambientWithMode = SoundSession.Setting(category: .ambient, mode: .moviePlayback, options: [.duckOthers])
 
         // Fails if: `prepare` stops moving the default `.soloAmbient` to `.ambient`.
         @Test("a session still at the system default becomes ambient, so muted videos mix with other apps")
@@ -193,9 +235,9 @@ extension EngineTests {
 
         // Fails if: `ownerChanged(true)` stops remembering the category, or `ownerChanged(false)` stops
         // restoring the whole of it (mode and options included) and forgetting it.
-        @Test("the sound getting an owner makes the session playback; losing it puts the host's session back")
+        @Test("the sound getting an owner makes an ambient session playback; losing it puts the session back")
         func ownerThenRestore() {
-            let audio = FakeAudioSession(Self.hostChoice)
+            let audio = FakeAudioSession(Self.ambientWithMode)
             let session = SoundSession(operations: audio.operations)
 
             session.ownerChanged(hasOwner: true)
@@ -203,7 +245,7 @@ extension EngineTests {
             #expect(audio.activations == 1)
 
             session.ownerChanged(hasOwner: false)
-            #expect(audio.setting == Self.hostChoice)
+            #expect(audio.setting == Self.ambientWithMode)
 
             // Forgotten: the next owner remembers what is in force then.
             audio.setting = Self.ambient
@@ -212,8 +254,8 @@ extension EngineTests {
             #expect(audio.setting == Self.ambient)
         }
 
-        // Fails if: `if remembered == nil` is dropped from `ownerChanged(true)`: the second call would
-        // remember `.playback` and the restore would leave it in force.
+        // Fails if: the `.ambient`/`.soloAmbient` guard is dropped from `ownerChanged(true)`: the second
+        // call would remember Digia's own `.playback` and the restore would leave it in force.
         @Test("a second owner call remembers nothing new")
         func rememberedOnce() {
             let audio = FakeAudioSession(Self.ambient)
@@ -223,6 +265,60 @@ extension EngineTests {
             session.ownerChanged(hasOwner: true)
             session.ownerChanged(hasOwner: false)
 
+            #expect(audio.setting == Self.ambient)
+        }
+
+        // Fails if: the `.ambient`/`.soloAmbient` guard is dropped from `ownerChanged(true)`: a host that
+        // chose `.playAndRecord` (a call, a recording) or its own `.playback` would be overwritten.
+        @Test("a category the host chose is left alone while a video is audible, and after")
+        func hostCategoryIsUntouchedWhileAudible() {
+            for host in [Self.hostChoice, Self.playAndRecord] {
+                let audio = FakeAudioSession(host)
+                let session = SoundSession(operations: audio.operations)
+
+                session.ownerChanged(hasOwner: true)
+                session.ownerChanged(hasOwner: false)
+
+                #expect(audio.applied.isEmpty, "\(host.category.rawValue): nothing set, nothing restored")
+                #expect(audio.activations == 0)
+            }
+        }
+
+        // Fails if: the `operations.current() == Self.audible` check is dropped from `ownerChanged(false)`
+        // (the host's change is overwritten by the old setting), or `remembered = nil` moves inside it (a
+        // later release restores a setting from before the host's change).
+        @Test("a host that changed the session while a video was audible keeps its change")
+        func hostChangeWhileAudibleSurvives() {
+            let audio = FakeAudioSession(Self.ambient)
+            let session = SoundSession(operations: audio.operations)
+            session.ownerChanged(hasOwner: true)
+            audio.setting = Self.playAndRecord
+
+            session.ownerChanged(hasOwner: false)
+
+            #expect(audio.setting == Self.playAndRecord)
+            #expect(audio.applied == [Self.playback], "only Digia's own change was ever made")
+
+            // Forgotten: playback again later (the host's own choice) is not undone by an old memory.
+            audio.setting = Self.playback
+            session.ownerChanged(hasOwner: false)
+            #expect(audio.setting == Self.playback)
+        }
+
+        // Fails if: `sound.releaseAll()` is dropped from the pool's `release`: a torn-down pool would
+        // keep the session playback, and the owner for good.
+        @Test("tearing the pool down releases the sound and puts the session back")
+        func poolReleaseFreesTheSound() {
+            let audio = FakeAudioSession(Self.ambient)
+            let pool = VideoPlayerPool(maxPlayers: 2, makeItem: { AVPlayerItem(url: $0) })
+            pool.soundSession.operations = audio.operations
+            let claimant = FakeClaimant(pool.sound)
+            pool.sound.claim(claimant, reason: .user)
+            #expect(audio.setting == Self.playback)
+
+            pool.release()
+
+            #expect(!pool.sound.hasOwner)
             #expect(audio.setting == Self.ambient)
         }
 
@@ -459,6 +555,179 @@ extension EngineTests {
             #expect(!player.avPlayer.isMuted)
             #expect(page.ownsSound)
             card.close(); page.close()
+        }
+
+        // Fails if: the same-player check is dropped from `soundTaken(by:)`: the page that hands the sound on
+        // to its replay (or the next view of one player) mutes the player they share and reports
+        // `onMutedByOther`, so a story viewer with sound on shows muted and plays silently.
+        @Test("the sound moving to another showing of the same player mutes nothing and tells nobody")
+        func soundMovingOnTheSamePlayerMutesNothing() async throws {
+            let pool = pool()
+            let old = showing(pool), replay = showing(pool)
+            var oldTold = 0
+            old.onMutedByOther = { oldTold += 1 }
+            old.show(audible("page", priority: .viewerPage))
+            #expect(await waitUntilEngine { old.ownsSound })
+            let player = try #require(old.player)
+
+            // The replay mounts before the old page lets go: the same key, so the same player.
+            replay.show(audible("page", priority: .viewerPage))
+
+            #expect(replay.player === player)
+            #expect(replay.ownsSound)
+            #expect(!old.ownsSound)
+            #expect(oldTold == 0)
+            #expect(!player.avPlayer.isMuted, "the sound goes on, on that player")
+            old.close()
+            #expect(replay.ownsSound, "the old page closing changes nothing")
+            replay.close()
+        }
+
+        // Fails if: `releaseSound(handingOver: true)` in `releaseLease` stops asking the other showings of the
+        // player: the owner's close frees the sound while the player stays audible, and the authored
+        // video below claims it as if free, so two Digia videos are heard at once.
+        @Test("an owner that gives up a shared player hands the sound to the showing still playing it")
+        func closingTheOwnerHandsTheSoundToTheOtherShowing() async throws {
+            let pool = pool()
+            let page = showing(pool), joined = showing(pool), other = showing(pool)
+            var otherTold = 0
+            joined.onMutedByOther = {}
+            other.onMutedByOther = { otherTold += 1 }
+            page.show(audible("shared", priority: .viewerPage))
+            #expect(await waitUntilEngine { page.ownsSound })
+            joined.show(audible("shared"))
+            let shared = try #require(page.player)
+            #expect(joined.player === shared, "joined the page's player, refused the sound (the page owns it for the user)")
+            #expect(!joined.ownsSound)
+
+            page.close()
+
+            #expect(joined.ownsSound, "handed over in the same turn")
+            #expect(pool.sound.heldReason == .user, "for the user's choice, as the page held it")
+            other.show(audible("other"))
+            #expect(await waitUntilEngine { otherTold == 1 }, "an authored video is refused: the sound is the joined one's")
+            #expect(other.player?.avPlayer.isMuted == true)
+            #expect(!shared.avPlayer.isMuted && joined.ownsSound)
+            joined.close(); other.close()
+        }
+
+        // Fails if: `applyPlaying(_, byUser: true)` stops being a user's action, or `userPlayed` is not kept for
+        // the claim that comes when the item is ready: the card's claim would be authored and refused by the page.
+        @Test("a play from the view's controls is the user's choice and takes the sound from a story page")
+        func userPlayIsTheUsers() async throws {
+            let pool = pool()
+            let page = showing(pool), card = showing(pool)
+            var pageTold = 0, cardTold = 0
+            page.onMutedByOther = { pageTold += 1 }
+            card.onMutedByOther = { cardTold += 1 }
+            page.show(audible("page", priority: .viewerPage))
+            #expect(await waitUntilEngine { page.ownsSound })
+            card.show(VideoShowingSpec(url: movie, key: "card", muted: false, volume: 0.01, autoplay: false))
+            #expect(!card.ownsSound)
+
+            card.userPlay()
+
+            #expect(await waitUntilEngine { card.ownsSound })
+            #expect(!page.ownsSound)
+            #expect(pageTold == 1)
+            #expect(cardTold == 0)
+            page.close(); card.close()
+        }
+
+        // Fails if: `syncSound(userAction: byUser && playing)` in `applyPlaying` stops asking again for an owner that
+        // is already playing: an authored owner would stay authored, and the next mount would take the sound.
+        @Test("a play from the controls makes an authored owner the user's")
+        func userPlayUpgradesAnAuthoredOwner() async throws {
+            let pool = pool()
+            let card = showing(pool), mounted = showing(pool)
+            var mountedTold = 0
+            mounted.onMutedByOther = { mountedTold += 1 }
+            card.show(audible("card"))
+            #expect(await waitUntilEngine { card.ownsSound })
+            #expect(pool.sound.heldReason == .authored)
+
+            card.userPlay()
+
+            #expect(pool.sound.heldReason == .user)
+            mounted.show(audible("mounted"))
+            #expect(await waitUntilEngine { mountedTold == 1 }, "an authored mount is refused now")
+            #expect(card.ownsSound)
+            card.close(); mounted.close()
+        }
+
+        /// The movie's picture with no audio track, served for `silentURL`.
+        private let silentURL = URL(string: "https://sound.test/silent.mp4")!
+
+        private func silentComposition() async throws -> AVMutableComposition {
+            let asset = AVURLAsset(url: URL(string: movie)!)
+            let picture = try #require(try await asset.loadTracks(withMediaType: .video).first)
+            let duration = try await asset.load(.duration)
+            let composition = AVMutableComposition()
+            let track = try #require(
+                composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            try track.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: picture, at: .zero)
+            return composition
+        }
+
+        // Fails if: `$0.hasAudioTrack` is dropped from `syncSound`: the silent video, unmuted and playing,
+        // would take the sound from the one that talks, and mute it.
+        @Test("a video with no audio track never takes the sound")
+        func videoWithoutAudioTrackDoesNotTakeTheSound() async throws {
+            let composition = try await silentComposition()
+            let silentURL = silentURL
+            let pool = VideoPlayerPool(maxPlayers: 3, makeItem: { url in
+                url == silentURL ? AVPlayerItem(asset: composition) : AVPlayerItem(url: url)
+            })
+            let talker = showing(pool), silent = showing(pool)
+            var talkerTold = 0, silentTold = 0
+            talker.onMutedByOther = { talkerTold += 1 }
+            silent.onMutedByOther = { silentTold += 1 }
+            talker.show(audible("talker"))
+            #expect(await waitUntilEngine { talker.ownsSound })
+
+            silent.show(VideoShowingSpec(url: silentURL.absoluteString, key: "silent", muted: false, volume: 0.01))
+            let silentPlayer = try #require(silent.player)
+            #expect(await waitUntilEngine {
+                silentPlayer.avPlayer.currentItem?.status == .readyToPlay && silentPlayer.avPlayer.timeControlStatus != .paused
+            }, "the silent video is ready and playing")
+            _ = await waitUntilEngine(timeout: 0.3) { false }
+
+            #expect(!silentPlayer.hasAudioTrack)
+            #expect(talker.player?.hasAudioTrack == true)
+            #expect(!silent.ownsSound)
+            #expect(talker.ownsSound)
+            #expect(talkerTold == 0 && silentTold == 0)
+            #expect(talker.player?.avPlayer.isMuted == false)
+            talker.close(); silent.close()
+        }
+
+        // Fails if: `stallTimedOut` stops releasing, `stallTask?.cancel()` is dropped from `timeControlChanged` (the
+        // short stall's timer would still fire), or the re-claim drops `keeping: reason` (the user's
+        // choice would come back as an authored one).
+        @Test("a stall of the delay gives the sound back and it is taken again, as before, when playback goes on; a shorter one keeps it")
+        func longStallGivesTheSoundBack() async throws {
+            let pool = pool()
+            let video = VideoShowing(pool: pool, spinnerDelay: 10, stallReleaseDelay: 0.3)
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { video.ownsSound })
+            video.userPlay()
+            #expect(pool.sound.heldReason == .user)
+
+            video.timeControlChanged(stalled: true)
+            video.timeControlChanged(stalled: false)
+            #expect(await waitUntilEngine(timeout: 0.6) { !video.ownsSound } == false, "a short stall keeps the sound")
+
+            video.timeControlChanged(stalled: true)
+            #expect(await waitUntilEngine(timeout: 3) { !video.ownsSound }, "a stall of the delay gives it back")
+            #expect(!pool.sound.hasOwner)
+            video.setPlaying(true)
+            #expect(!video.ownsSound, "and nothing takes it again while it waits")
+
+            video.timeControlChanged(stalled: false)
+
+            #expect(video.ownsSound)
+            #expect(pool.sound.heldReason == .user, "for the reason it gave it up with")
+            video.close()
         }
     }
 }
