@@ -67,7 +67,9 @@ public final class DigiaVideoPlayer {
 
     private let frames = FrameBox()
     private var videoOutput: AVPlayerItemVideoOutput?
-    private var displayLink: CADisplayLink?
+    /// Main-runloop confined in practice (every access is on the main actor); marked
+    /// `nonisolated(unsafe)` only so the nonisolated `deinit` safety net can stop it.
+    private nonisolated(unsafe) var displayLink: CADisplayLink?
     /// The `.layer` outputs (attached layers and reported views), each with its own first frame.
     private var outputs: [OutputEntry] = []
     /// Held weakly: several holders can observe one player at once (a floater and its joined
@@ -154,6 +156,11 @@ public final class DigiaVideoPlayer {
     /// Opens `item` on this same player; it resets as a re-point does.
     public func replace(item: AVPlayerItem?) {
         guard !released else { return }
+        // AVFoundation never cancels the outgoing item's requests, so without this the range
+        // cache would keep downloading a file nothing reads anymore (as in `releaseItem`).
+        if let old = avPlayer.currentItem {
+            ((old.asset as? AVURLAsset)?.resourceLoader.delegate as? MediaResourceLoader)?.cancelLoading(for: old)
+        }
         avPlayer.replaceCurrentItem(with: item)
         // KVO adopts it inline on main; this covers a call that raced it.
         adopt(avPlayer.currentItem)
@@ -292,6 +299,13 @@ public final class DigiaVideoPlayer {
         onNewFrame = nil
         observers.removeAll()
         owner = nil
+    }
+
+    /// Safety net for a `.pixelBuffers` player dropped without `release()`: without this its
+    /// display link would keep firing on the main thread forever. `release()` stays the normal
+    /// path; this only covers a teardown that bypassed it.
+    deinit {
+        displayLink?.invalidate()
     }
 
     // MARK: - Reads
@@ -472,7 +486,9 @@ public final class DigiaVideoPlayer {
         case .pixelBuffers:
             if let attachedItem { attachOutput(to: attachedItem) }
             if displayLink == nil {
-                let link = CADisplayLink(target: DisplayLinkTarget(self), selector: #selector(DisplayLinkTarget.fire))
+                let target = DisplayLinkTarget(self)
+                let link = CADisplayLink(target: target, selector: #selector(DisplayLinkTarget.fire))
+                target.link = link
                 link.add(to: .main, forMode: .common)
                 displayLink = link
             }
@@ -613,12 +629,18 @@ private final class OutputEntry {
 @MainActor
 private final class DisplayLinkTarget: NSObject {
     private weak var player: DigiaVideoPlayer?
+    weak var link: CADisplayLink?
 
     init(_ player: DigiaVideoPlayer) {
         self.player = player
     }
 
     @objc func fire() {
-        player?.displayLinkFired()
+        // The player went away without `release()`: stop the link so it doesn't fire forever.
+        guard let player else {
+            link?.invalidate()
+            return
+        }
+        player.displayLinkFired()
     }
 }
