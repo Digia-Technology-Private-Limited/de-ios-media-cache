@@ -391,7 +391,20 @@ public actor MediaRangeCacheStore {
 
     private func release(_ key: String) {
         let count = active[key, default: 0] - 1
-        active[key] = count > 0 ? count : nil
+        if count > 0 {
+            active[key] = count
+            return
+        }
+        active[key] = nil
+        // No serve or fetch is using this entry: drop its file handle so idle
+        // entries don't pile up FDs toward iOS's 256 soft limit. The handle
+        // reopens lazily on next access; bytes and index are untouched.
+        files[key]?.close()
+    }
+
+    /// Whether the entry for `url` currently holds its OS file handle. Test hook.
+    internal func isHandleOpen(for url: URL) -> Bool {
+        files[mediaCacheKey(for: url)]?.isHandleOpen ?? false
     }
 
     /// Fetches one missing range and returns the number of requested-window bytes
@@ -478,7 +491,8 @@ public actor MediaRangeCacheStore {
     /// exceeding the per-entry cap), and hands each reader the bytes of its own
     /// window. A server that ignores Range answers 200 with the whole body, which
     /// is saved as one complete file. Local I/O failures degrade to pass-through
-    /// serving instead of failing playback. With no reader left, the fetch stops
+    /// serving instead of failing playback, and mark the entry unwritable so
+    /// later fetches skip persisting it. With no reader left, the fetch stops
     /// at the first byte that is already stored.
     private func runFetch(fetchID: UInt64, url: URL) async {
         guard let fetch = fetches[fetchID] else { return }
@@ -516,7 +530,7 @@ public actor MediaRangeCacheStore {
 
             var cursor = result.rangeSupported ? offset : 0
             fetch.cursor = cursor
-            var writable = entry.maxStoredEnd <= maxBytes
+            var writable = entry.isWritable && entry.maxStoredEnd <= maxBytes
             for try await chunk in result.chunks {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
@@ -524,7 +538,15 @@ public actor MediaRangeCacheStore {
                 cursor += Int64(chunk.count)
                 if writable {
                     if entry.maxStoredEnd + Int64(chunk.count) <= maxBytes {
-                        try entry.write(chunk, at: chunkStart)
+                        do {
+                            try entry.write(chunk, at: chunkStart)
+                        } catch {
+                            // Local I/O failure (ENOSPC, purged Caches dir): stop
+                            // persisting this entry but keep serving the bytes
+                            // already fetched from the network.
+                            writable = false
+                            entry.markUnwritable()
+                        }
                     } else {
                         writable = false
                     }

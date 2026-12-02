@@ -231,6 +231,66 @@ struct MediaRangeCacheStoreTests {
         #expect(await fake.callCount() == 1)
     }
 
+    // Guards the pass-through degrade in `runFetch`: a disk write failure must not
+    // fail playback. A directory sits at the entry's file path (mirroring the
+    // private `fileName(for:key:)` — "`<key>.mp4`" here), so opening it for
+    // updating throws, like a write to a full or purged disk. The fetched bytes
+    // are still delivered, and the entry stays unwritable: later reads keep
+    // fetching instead of serving stored bytes.
+    @Test("a disk write failure still plays the fetched bytes and stops persisting")
+    func diskWriteFailureDegradesToPassThrough() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let body = patternBody(count: 256)
+        await fake.setBehavior(url: url, body: body)
+        let folder = testFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let blocker = folder.appendingPathComponent("\(mediaCacheKey(for: url)).mp4", isDirectory: true)
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        let store = MediaRangeCacheStore(folder: folder, client: fake)
+
+        let first = try await store.read(url: url, offset: 0, length: 64)
+
+        #expect(first == body.subdata(in: 0 ..< 64))
+        #expect(await fake.callCount() == 1)
+
+        try FileManager.default.removeItem(at: blocker)
+        _ = try await store.read(url: url, offset: 0, length: 64)
+        _ = try await store.read(url: url, offset: 0, length: 64)
+        #expect(await fake.callCount() == 3)
+    }
+
+    // Guards the idle-handle close in `release(_:)`: while a fetch is using an
+    // entry its handle is open, but once no serve or fetch is using it the handle
+    // is dropped (reopened lazily), so many small entries can't pile up FDs
+    // toward iOS's 256 soft limit.
+    @Test("idle entries hold no open file handle")
+    func idleEntriesHoldNoOpenHandle() async throws {
+        let fake = FakeRangeFetchClient()
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let urls = (0 ..< 10).map { videoURL("clip-\($0).mp4") }
+        for url in urls {
+            await fake.setBehavior(url: url, body: patternBody(count: 1_024))
+        }
+        // Stream the first read in small delayed chunks so its fetch — and its
+        // open handle — stays alive long enough to observe.
+        await fake.setChunking(size: 100, delayNanoseconds: 200_000_000)
+
+        let first = urls[0]
+        let read = Task { try await store.read(url: first, offset: 0, length: nil) }
+        #expect(await waitUntil { await store.isHandleOpen(for: first) }, "handle opens while the entry is in use")
+        #expect(try await read.value == patternBody(count: 1_024))
+        #expect(await store.isHandleOpen(for: first) == false)
+
+        await fake.setChunking(size: 0, delayNanoseconds: 0)
+        for url in urls.dropFirst() {
+            _ = try await store.read(url: url, offset: 0, length: 64)
+            #expect(await store.isHandleOpen(for: url) == false)
+        }
+    }
+
     @Test("open-ended local-hit read streams identical bytes in bounded chunks")
     func openEndedLocalHitStreamsIdenticalBytes() async throws {
         let fake = FakeRangeFetchClient()
