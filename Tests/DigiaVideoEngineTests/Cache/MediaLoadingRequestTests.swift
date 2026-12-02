@@ -11,6 +11,7 @@ internal final class FakeLoadingRequest: MediaLoadingRequest, @unchecked Sendabl
     internal let requestedOffset: Int64
     internal let requestedLength: Int
     internal let requestsAllDataToEnd: Bool
+    internal let wantsData: Bool
     internal var requestID: AnyObject { self }
 
     private let lock = NSLock()
@@ -19,10 +20,11 @@ internal final class FakeLoadingRequest: MediaLoadingRequest, @unchecked Sendabl
     private var finished = false
     private var finishError: NSError?
 
-    internal init(offset: Int64 = 0, length: Int = 0, toEnd: Bool = false) {
+    internal init(offset: Int64 = 0, length: Int = 0, toEnd: Bool = false, wantsData: Bool = true) {
         self.requestedOffset = offset
         self.requestedLength = length
         self.requestsAllDataToEnd = toEnd
+        self.wantsData = wantsData
     }
 
     internal func fillContentInfo(contentType: String?, contentLength: Int64, byteRangeSupported: Bool) {
@@ -124,6 +126,27 @@ struct MediaLoadingRequestTests {
         #expect(request.receivedBytes == body.subdata(in: 10 ..< 30))
         #expect(request.isFinished)
         #expect(request.terminalError == nil)
+    }
+
+    // Fails if: loading_request_worker.swift `guard request.wantsData else {` is removed — a
+    // content-information-only request (length 0) is then served as an open-ended read.
+    @Test("a content-information-only request fetches two bytes for its headers, not the whole video")
+    func contentInfoOnlyRequestProbesTwoBytes() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        await fake.setBehavior(url: url, body: patternBody(count: 4096), totalLength: 4096)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let request = FakeLoadingRequest(wantsData: false)
+        await LoadingRequestWorker(store: store, url: url, request: request).start().value
+
+        #expect(request.recordedFills.last?.contentLength == 4096)
+        #expect(request.receivedBytes.isEmpty)
+        #expect(request.isFinished && request.terminalError == nil)
+        let ranges = await fake.recordedRanges()
+        #expect(ranges.count == 1)
+        #expect(ranges.first == 0 ..< 2)
     }
 
     @Test("worker serves requestsAllDataToEndOfResource as an open-ended fetch when the total is unknown")

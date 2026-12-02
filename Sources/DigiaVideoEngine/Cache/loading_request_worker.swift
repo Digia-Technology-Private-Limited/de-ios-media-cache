@@ -33,6 +33,9 @@ internal protocol MediaLoadingRequest: AnyObject, Sendable {
     var requestedOffset: Int64 { get }
     var requestedLength: Int { get }
     var requestsAllDataToEnd: Bool { get }
+    /// False for a content-information-only request (no data request): it wants the type,
+    /// length and range support, never bytes.
+    var wantsData: Bool { get }
     /// Stable identity for loader bookkeeping: the wrapped AVAsset request in
     /// production, the fake itself in tests.
     var requestID: AnyObject { get }
@@ -69,6 +72,10 @@ internal final class AVAssetLoadingRequestAdapter: MediaLoadingRequest, @uncheck
 
     internal var requestsAllDataToEnd: Bool {
         request.dataRequest?.requestsAllDataToEndOfResource ?? false
+    }
+
+    internal var wantsData: Bool {
+        request.dataRequest != nil
     }
 
     internal func fillContentInfo(contentType: String?, contentLength: Int64, byteRangeSupported: Bool) {
@@ -131,6 +138,32 @@ internal final class LoadingRequestWorker {
                     byteRangeSupported: info.byteRangeAccessSupported
                 )
             }
+            // A content-information-only request wants no bytes. With nothing stored, the
+            // smallest ranged fetch (the first two bytes) brings the headers that answer it;
+            // treating its zero length as "to the end" downloaded the whole video instead.
+            guard request.wantsData else {
+                do {
+                    if await store.contentInfo(for: url) == nil {
+                        try await store.serve(
+                            url: url,
+                            offset: 0,
+                            length: LoadingRequestWorker.contentInfoProbeBytes,
+                            onResponse: { info in
+                                request.fillContentInfo(
+                                    contentType: info.contentType,
+                                    contentLength: info.contentLength,
+                                    byteRangeSupported: info.byteRangeAccessSupported
+                                )
+                            },
+                            onData: { _ in }
+                        )
+                    }
+                    request.finish(error: nil)
+                } catch {
+                    request.finish(error: LoadingRequestWorker.finishingError(error))
+                }
+                return
+            }
             // requestsAllDataToEndOfResource with an unknown total is an
             // open-ended fetch; clamp to a bounded range only when the total is
             // known, guarding against offset >= total (no underflow).
@@ -171,6 +204,10 @@ internal final class LoadingRequestWorker {
         task = nil
         request.finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled, userInfo: nil))
     }
+
+    /// What a content-information-only request fetches when nothing is stored: enough for the
+    /// server to answer with the headers.
+    internal static let contentInfoProbeBytes = 2
 
     internal static func finishingError(_ error: any Error) -> NSError {
         if error is CancellationError {
