@@ -65,5 +65,8 @@ internal func mediaCacheUTI(forMimeType mimeType: String?) -> String {
 internal func isCacheable(mimeType: String?) -> Bool {
     guard let mimeType else { return true }
     let lower = mimeType.lowercased()
+    // WebM has no AVFoundation decoder: caching it poisons the entry, so
+    // every playback of that URL fails with -11829 until LRU eviction.
+    if lower == "video/webm" || lower.hasPrefix("video/webm;") { return false }
     return lower.hasPrefix("video/") || lower.hasPrefix("audio/") || lower.hasPrefix("application/")
 }

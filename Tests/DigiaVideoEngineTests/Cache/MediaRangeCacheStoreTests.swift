@@ -494,6 +494,16 @@ struct MediaRangeCacheStoreTests {
         #expect(!isCacheable(mimeType: "text/html"))
     }
 
+    // Guards the WebM exclusion in `isCacheable(mimeType:)`: AVFoundation has
+    // no WebM decoder, so a cached WebM entry fails every playback with
+    // -11829 until LRU-evicted. The gate refuses to persist it.
+    @Test("WebM is never cached; iOS-playable video still is")
+    func webmIsNeverCached() {
+        #expect(!isCacheable(mimeType: "video/webm"))
+        #expect(!isCacheable(mimeType: "Video/WebM; codecs=\"vp9\""))
+        #expect(isCacheable(mimeType: "video/mp4"))
+    }
+
     @Test("MIME type maps to the AVFoundation UTI")
     func mimeTypeMapsToUTI() {
         #expect(mediaCacheUTI(forMimeType: "video/mp4") == "public.mpeg-4")
@@ -597,6 +607,25 @@ private final class NotFoundProtocol: URLProtocol {
 
 @Suite("Media range fetch client", .tags(.media, .unit))
 struct URLSessionRangeFetchClientTests {
+    // Guards `rangeFetchRequest`: every fetch carries the AppleCoreMedia
+    // User-Agent so `Vary: User-Agent` CDNs (ImageKit) serve playable MP4,
+    // and the Range formatting is unchanged by the extraction.
+    @Test("built range requests identify as AppleCoreMedia")
+    func rangeRequestsIdentifyAsAppleCoreMedia() {
+        let url = URL(string: "https://cdn.example.com/video.mp4")!
+        let bounded = rangeFetchRequest(url: url, range: 0 ..< 10)
+        #expect(bounded.value(forHTTPHeaderField: "User-Agent")?.contains("AppleCoreMedia") == true)
+        #expect(bounded.value(forHTTPHeaderField: "Range") == "bytes=0-9")
+
+        let openEnded = rangeFetchRequest(url: url, range: 100 ..< Int64.max)
+        #expect(openEnded.value(forHTTPHeaderField: "User-Agent")?.contains("AppleCoreMedia") == true)
+        #expect(openEnded.value(forHTTPHeaderField: "Range") == "bytes=100-")
+
+        let whole = rangeFetchRequest(url: url, range: nil)
+        #expect(whole.value(forHTTPHeaderField: "User-Agent")?.contains("AppleCoreMedia") == true)
+        #expect(whole.value(forHTTPHeaderField: "Range") == nil)
+    }
+
     // Guards the status check that runs before the MIME gate in `URLSessionRangeFetchClient.fetch`.
     @Test("an HTTP error page fails with its status, not as unsupported markup")
     func httpErrorFailsWithItsStatus() async {
