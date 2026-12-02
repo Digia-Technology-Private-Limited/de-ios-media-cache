@@ -534,7 +534,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
         return (
             holder.holds.contains(.viewerPage) ? 1 : 0,
             avPlayer.currentItem?.status == .readyToPlay ? 0 : 1,
-            avPlayer.rate == 0 ? 0 : 1,
+            // A stalled player (waiting for data) is still playing: it is not the cheap victim.
+            avPlayer.timeControlStatus == .paused ? 0 : 1,
             holder.seq
         )
     }

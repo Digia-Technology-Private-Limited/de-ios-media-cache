@@ -50,7 +50,7 @@ public enum VideoShowingFailure: Equatable, Sendable {
 }
 
 /// Where a showing is, the same five cases on every engine. `playing` and `paused` follow the
-/// player's rate.
+/// player's `timeControlStatus` (a stall still counts as playing).
 public enum VideoShowingState: Equatable {
     /// In the pool's queue, on its still. Not produced since 2026-11-13: no showing waits (the
     /// pool's queue is kept unused); kept so the five cases match the other engines.
@@ -81,7 +81,7 @@ public enum VideoShowingState: Equatable {
 ///    item, from where it was. Otherwise, or with nothing to take, the hold goes back and the
 ///    still shows (`pending`), with no failed box and no `onFailure`.
 /// 3. Wants to play: autoplay or the user (`setPlaying`, or a play or pause from the native
-///    controls of a Stage-2 video, heard on the player's rate). The end of the video is not a pause.
+///    controls of a Stage-2 video, heard on the player's `timeControlStatus`). The end of the video is not a pause.
 /// 4. No player after eviction (the pool's eviction observer: a replacement took it, or a
 ///    re-point, R2-06c), or after decoder busy, or after the OS reclaimed the decoder of a ready
 ///    item: the still shows and nothing is retried by itself. It borrows again only when shown
@@ -235,7 +235,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if let failure {
             next = .failed(failure)
         } else if let player {
-            next = player.avPlayer.rate != 0 ? .playing(player) : .paused(player)
+            // `timeControlStatus`, not `rate`: a stalled player (waiting for data) has rate 0 but
+            // still means to play, so it reads as playing, not paused.
+            next = player.avPlayer.timeControlStatus != .paused ? .playing(player) : .paused(player)
         } else {
             next = .pending
         }
@@ -350,16 +352,19 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     /// A play or pause from the native controls sets the play intent (decision 2b). Read on the
-    /// next turn, so the pool's own pause of a player it takes back is not heard. The drop to 0 at
-    /// the end of the item is not a pause.
+    /// next turn, so the pool's own pause of a player it takes back is not heard. Heard on
+    /// `timeControlStatus`, not `rate`: a network stall drops the rate to 0 while the player is
+    /// still waiting to play, and taking that for a pause made a stalled video stay paused after
+    /// the app came back. The drop at the end of the item is not a pause, and neither is the
+    /// showing's own pause while the app is inactive.
     private func watchRate(of player: AVPlayer) {
-        rateObserver = player.observe(\.rate, options: [.new]) { [weak self] player, _ in
+        rateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Task { @MainActor in
                 guard let self, self.player?.avPlayer === player else { return }
                 self.refreshState()
-                guard self.failure == nil, !self.seekPending,
+                guard self.failure == nil, !self.seekPending, !self.appPaused,
                       self.spec?.priority.isStage1 == false else { return }
-                let playing = player.rate != 0
+                let playing = player.timeControlStatus != .paused
                 if !playing, VideoPlayerPool.isFinished(player) { return }
                 self.wantsPlaying = playing
             }
