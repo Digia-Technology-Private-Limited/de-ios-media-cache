@@ -31,6 +31,15 @@ internal final class CachedMediaFile {
     internal private(set) var index: RangeIndexStore
     private var handle: FileHandle?
 
+    /// False after a disk write fails (ENOSPC, purged Caches dir, …): the entry
+    /// degrades to network pass-through and later fetches skip persisting it
+    /// instead of retrying a failing write on every fetch.
+    internal private(set) var isWritable = true
+
+    /// Whether the entry currently holds its OS file handle. Test hook for the
+    /// idle-handle close in `MediaRangeCacheStore.release(_:)`.
+    internal var isHandleOpen: Bool { handle != nil }
+
     internal init(dataURL: URL) {
         self.dataURL = dataURL
         self.index = RangeIndexPersistence.load(dataURL: dataURL) ?? RangeIndexStore()
@@ -128,6 +137,14 @@ internal final class CachedMediaFile {
         assert(!Thread.isMainThread)
         try? handle?.synchronize()
         RangeIndexPersistence.save(index, dataURL: dataURL)
+    }
+
+    /// Marks the entry unwritable after a disk write failure and drops its file
+    /// handle, whose target may no longer exist. Reads reopen it lazily and
+    /// degrade to a re-fetch when the bytes are gone.
+    internal func markUnwritable() {
+        isWritable = false
+        close()
     }
 
     internal func close() {
