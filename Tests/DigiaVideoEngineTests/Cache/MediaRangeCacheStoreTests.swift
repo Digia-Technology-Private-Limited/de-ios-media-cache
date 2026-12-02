@@ -148,6 +148,33 @@ private func patternBody(count: Int) -> Data {
     Data((0 ..< count).map { UInt8($0 % 251) })
 }
 
+/// Counts and concatenates the chunks one `serve` call delivers via `onData`.
+/// A class (not an actor) because `onData` is synchronous; `Sendable` by lock.
+private final class ChunkTally: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks = 0
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        chunks += 1
+        data.append(chunk)
+    }
+
+    var bytes: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+
+    var chunkCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks
+    }
+}
+
 private func waitUntil(_ condition: @escaping () async -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(5)
     while await !condition() {
@@ -262,6 +289,32 @@ struct MediaRangeCacheStoreTests {
             _ = try await store.read(url: url, offset: 0, length: 64)
             #expect(await store.isHandleOpen(for: url) == false)
         }
+    }
+
+    @Test("open-ended local-hit read streams identical bytes in bounded chunks")
+    func openEndedLocalHitStreamsIdenticalBytes() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        // Spans several 64 KiB serve chunks, so the chunked local-hit path must
+        // deliver it in pieces while producing byte-identical output.
+        let body = patternBody(count: 200_000)
+        await fake.setBehavior(url: url, body: body)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = try await store.read(url: url, offset: 0, length: body.count)
+        #expect(await fake.callCount() == 1)
+
+        let delivered = ChunkTally()
+        try await store.serve(
+            url: url, offset: 0, length: nil,
+            onResponse: { _ in },
+            onData: { delivered.append($0) }
+        )
+
+        #expect(delivered.bytes == body)
+        #expect(delivered.chunkCount > 1)
+        #expect(await fake.callCount() == 1)
     }
 
     @Test("later range overlapping stored bytes fetches only the gap")
@@ -486,6 +539,36 @@ struct MediaRangeCacheStoreTests {
         #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 
+    // Guards the `tail` resume at the end of the `length == nil` branch in `serve`:
+    // an open-ended read that joins an in-flight bounded warm must continue past
+    // the warm's window once the total is known, not return a clean EOF there.
+    // The single line this protects is the `tail = ...` resume: reverting it to
+    // an unconditional return leaves the reader with exactly the warm's 512 KiB,
+    // so `data == body` fails.
+    @Test("open-ended read joining a bounded warm continues to the real end")
+    func openEndedReadJoiningBoundedWarmContinuesPastWarmBoundary() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let total: Int64 = 1_048_576
+        let warmLength: Int64 = 524_288
+        let body = patternBody(count: Int(total))
+        await fake.setBehavior(url: url, body: body)
+        // Hold the headers back so the open-ended read joins the warm's fetch
+        // while its cursor is still at 0.
+        await fake.setDelay(200_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        async let warm = store.warm(url: url, offset: 0, length: Int(warmLength))
+        #expect(await waitUntil { await fake.callCount() == 1 })
+        async let full = store.read(url: url, offset: 0, length: nil)
+        let (_, data) = try await (warm, full)
+
+        #expect(data == body)
+        let expected: [Range<Int64>?] = [0 ..< warmLength, warmLength ..< total]
+        #expect(await fake.recordedRanges() == expected)
+    }
+
     @Test("process-wide one store per folder")
     func sharedStorePerFolder() async {
         let folder = testFolder()
@@ -552,6 +635,16 @@ struct MediaRangeCacheStoreTests {
         #expect(isCacheable(mimeType: "application/octet-stream"))
         #expect(isCacheable(mimeType: nil))
         #expect(!isCacheable(mimeType: "text/html"))
+    }
+
+    // Guards the WebM exclusion in `isCacheable(mimeType:)`: AVFoundation has
+    // no WebM decoder, so a cached WebM entry fails every playback with
+    // -11829 until LRU-evicted. The gate refuses to persist it.
+    @Test("WebM is never cached; iOS-playable video still is")
+    func webmIsNeverCached() {
+        #expect(!isCacheable(mimeType: "video/webm"))
+        #expect(!isCacheable(mimeType: "Video/WebM; codecs=\"vp9\""))
+        #expect(isCacheable(mimeType: "video/mp4"))
     }
 
     @Test("MIME type maps to the AVFoundation UTI")
@@ -657,6 +750,25 @@ private final class NotFoundProtocol: URLProtocol {
 
 @Suite("Media range fetch client", .tags(.media, .unit))
 struct URLSessionRangeFetchClientTests {
+    // Guards `rangeFetchRequest`: every fetch carries the AppleCoreMedia
+    // User-Agent so `Vary: User-Agent` CDNs (ImageKit) serve playable MP4,
+    // and the Range formatting is unchanged by the extraction.
+    @Test("built range requests identify as AppleCoreMedia")
+    func rangeRequestsIdentifyAsAppleCoreMedia() {
+        let url = URL(string: "https://cdn.example.com/video.mp4")!
+        let bounded = rangeFetchRequest(url: url, range: 0 ..< 10)
+        #expect(bounded.value(forHTTPHeaderField: "User-Agent")?.contains("AppleCoreMedia") == true)
+        #expect(bounded.value(forHTTPHeaderField: "Range") == "bytes=0-9")
+
+        let openEnded = rangeFetchRequest(url: url, range: 100 ..< Int64.max)
+        #expect(openEnded.value(forHTTPHeaderField: "User-Agent")?.contains("AppleCoreMedia") == true)
+        #expect(openEnded.value(forHTTPHeaderField: "Range") == "bytes=100-")
+
+        let whole = rangeFetchRequest(url: url, range: nil)
+        #expect(whole.value(forHTTPHeaderField: "User-Agent")?.contains("AppleCoreMedia") == true)
+        #expect(whole.value(forHTTPHeaderField: "Range") == nil)
+    }
+
     // Guards the status check that runs before the MIME gate in `URLSessionRangeFetchClient.fetch`.
     @Test("an HTTP error page fails with its status, not as unsupported markup")
     func httpErrorFailsWithItsStatus() async {
