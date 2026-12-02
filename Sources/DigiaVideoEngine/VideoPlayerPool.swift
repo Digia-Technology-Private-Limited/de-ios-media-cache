@@ -172,6 +172,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// `keptPlayheadLimit` entries, the oldest dropped first (N8).
     private var evictedResume: [String: (url: URL, ms: Int64, at: UInt64)] = [:]
     private var seq: UInt64 = 0
+    /// Tokens from `observeMemoryPressure`, removed in `deinit`.
+    private var memoryPressureObservers: [NSObjectProtocol] = []
 
     public init(
         maxPlayers: Int = maxPoolPlayers(deviceClass: deviceClassFor(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)),
@@ -410,6 +412,10 @@ public final class VideoPlayerPool: @unchecked Sendable {
         evictedResume.removeAll()
     }
 
+    deinit {
+        for observer in memoryPressureObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
     /// Queues a surface for a player (kept, unused since 2026-11-13). `onAvailable` runs on a later
     /// main-queue turn once `key` is not held; the surface then borrows again. It stays queued,
     /// with its place, until a borrow of `key` succeeds or it calls `cancelWait`.
@@ -598,9 +604,9 @@ extension VideoPlayerPool {
     /// process. The observers hold the pool weakly.
     public func observeMemoryPressure() {
         for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            memoryPressureObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.onMemoryPressure() }
-            }
+            })
         }
     }
 }
