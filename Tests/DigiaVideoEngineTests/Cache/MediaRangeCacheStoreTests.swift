@@ -595,6 +595,112 @@ private final class NotFoundProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+// MARK: - Chunked delegate fetch stubs
+
+/// Locked box for stub-protocol state: `URLProtocol` callbacks are synchronous
+/// while tests configure before fetching, so stub state crosses concurrency
+/// domains.
+private final class StubState<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+}
+
+/// Serves a canned 206 body split across several spaced `didLoad` calls, so
+/// the delegate receives multiple chunks the way a real network delivers them.
+private final class ChunkedBodyProtocol: URLProtocol {
+    static let body = StubState(Data())
+    static let chunkSize = StubState(16_384)
+    static let gapSeconds = StubState(0.005)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let body = Self.body.get()
+        let total = body.count
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "video/mp4",
+                "Content-Range": "bytes 0-\(total - 1)/\(total)",
+                "Content-Length": "\(total)",
+            ])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        // Synchronous and spaced: each `didLoad` is a separate delegate
+        // delivery, and the gaps keep the session from coalescing them.
+        var offset = 0
+        let size = Self.chunkSize.get()
+        while offset < body.count {
+            Thread.sleep(forTimeInterval: Self.gapSeconds.get())
+            let end = min(offset + size, body.count)
+            client?.urlProtocol(self, didLoad: body.subdata(in: offset ..< end))
+            offset = end
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Answers 206 headers, sends one chunk, then hangs until the task is
+/// cancelled, so a test can prove that stopping iteration cancels the network
+/// task.
+private final class SlowThenHangingProtocol: URLProtocol {
+    static let stopLoadingSeen = StubState(false)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.stopLoadingSeen.set(false)
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "video/mp4",
+                "Content-Range": "bytes 0-1023/1000000",
+            ])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 0xAB, count: 1024))
+        // Never finishes: the only way out is task cancellation.
+    }
+
+    override func stopLoading() {
+        Self.stopLoadingSeen.set(true)
+    }
+}
+
+/// Never answers at all, so a test can cancel while parked in the response wait.
+private final class NeverRespondingProtocol: URLProtocol {
+    static let stopLoadingSeen = StubState(false)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.stopLoadingSeen.set(false)
+    }
+
+    override func stopLoading() {
+        Self.stopLoadingSeen.set(true)
+    }
+}
+
 @Suite("Media range fetch client", .tags(.media, .unit))
 struct URLSessionRangeFetchClientTests {
     // Guards the status check that runs before the MIME gate in `URLSessionRangeFetchClient.fetch`.
@@ -612,5 +718,61 @@ struct URLSessionRangeFetchClientTests {
             #expect(nsError.domain == MediaResourceLoader.httpStatusErrorDomain)
             #expect(nsError.code == 404)
         }
+    }
+
+    @Test("chunked delivery reassembles the exact bytes across many chunks")
+    func chunkedDeliveryReassemblesExactBytes() async throws {
+        let body = Data((0 ..< 200_000).map { UInt8($0 % 251) })
+        ChunkedBodyProtocol.body.set(body)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ChunkedBodyProtocol.self]
+        let client = URLSessionRangeFetchClient(session: URLSession(configuration: configuration))
+
+        let result = try await client.fetch(url: URL(string: "https://cdn.example.com/clip.mp4")!, range: 0 ..< 200_000)
+
+        #expect(result.rangeSupported)
+        #expect(result.totalLength == 200_000)
+        #expect(result.contentType == "video/mp4")
+        var received = Data()
+        var chunkCount = 0
+        for try await chunk in result.chunks {
+            chunkCount += 1
+            received.append(chunk)
+        }
+        #expect(received == body)
+        #expect(chunkCount > 1)
+    }
+
+    @Test("stopping iteration cancels the in-flight network task")
+    func stoppingIterationCancelsNetworkTask() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SlowThenHangingProtocol.self]
+        let client = URLSessionRangeFetchClient(session: URLSession(configuration: configuration))
+
+        do {
+            let result = try await client.fetch(url: URL(string: "https://cdn.example.com/clip.mp4")!, range: 0 ..< 1_000_000)
+            for try await _ in result.chunks {
+                break
+            }
+        }
+        #expect(await waitUntil { SlowThenHangingProtocol.stopLoadingSeen.get() })
+    }
+
+    @Test("cancelling during the response wait fails promptly with cancellation")
+    func cancellingDuringResponseWaitFails() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NeverRespondingProtocol.self]
+        let client = URLSessionRangeFetchClient(session: URLSession(configuration: configuration))
+
+        let task = Task { try await client.fetch(url: URL(string: "https://cdn.example.com/clip.mp4")!, range: 0 ..< 10) }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("expected the cancelled fetch to throw")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(await waitUntil { NeverRespondingProtocol.stopLoadingSeen.get() })
     }
 }
