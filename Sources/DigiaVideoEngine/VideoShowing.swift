@@ -479,7 +479,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         failure = cause
         showSpinner = false
         spinnerTask?.cancel()
-        // A failed showing plays nothing: its player goes back now, so a waiter starts (OD-24).
+        // A failed showing plays nothing: its player goes back now.
         releasePlayer()
         refreshState()
         onFailure?(cause)

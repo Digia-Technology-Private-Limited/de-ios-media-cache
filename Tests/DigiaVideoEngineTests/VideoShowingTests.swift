@@ -523,7 +523,6 @@ extension EngineTests {
             #expect(first !== second)
             #expect(a.wantsPlaying && b.wantsPlaying)
             #expect(a.state != .waiting && b.state != .waiting)
-            #expect(pool.queuedKeys.isEmpty)
             #expect(pool.heldKeys == ["a", "b"])
             a.close(); b.close()
         }

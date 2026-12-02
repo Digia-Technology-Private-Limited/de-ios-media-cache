@@ -84,15 +84,12 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 ///   page's (`viewerPage`) only for the newly visible page, as the page being left, last. The
 ///   holder taken is told and shows its still; its playhead is kept so it resumes there when it
 ///   is shown again (`takeResumeMs`, decision 2a). Nobody takes a player back automatically.
-/// - Wait queue (2026-11-12): `wait` / `updateWait` / `cancelWait` and the wake path are kept but
-///   unused (owner, 2026-11-13): no showing waits any more. With no ceiling, a waiter whose key is
-///   not held is woken at once.
 /// - An extra given back is parked, not destroyed, so a borrow in the next seconds reuses it;
 ///   after `parkSeconds` it is destroyed while the pool is over its size. A memory warning
 ///   (`onMemoryPressure`) destroys idle players and the story's previous-page hold. Entering the
 ///   background (`onBackground`) only lets free players go of their items, keeping the players and
 ///   every hold, so a user who switches apps for a moment comes back to warm players.
-/// - Bookkeeping is bounded by the live players (N8), plus eviction observers, waiters and at most
+/// - Bookkeeping is bounded by the live players (N8), plus eviction observers and at most
 ///   `keptPlayheadLimit` playheads of taken keys.
 /// - One Digia video makes sound at a time: `sound` says which. The shared audio session follows
 ///   it (`SoundSession`): a default session becomes `.ambient` at the first borrow, `.playback`
@@ -114,16 +111,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
         /// The highest rank among the current holds.
         /// No hold: a Stage-2 rank, so it never counts as a story page.
         var priority: PoolPriority { holds.min() ?? .onScreen }
-    }
-
-    private struct Waiter {
-        let token: UUID
-        let key: String
-        let url: URL
-        /// When it started waiting; `updateWait` keeps it.
-        let seq: UInt64
-        var wantsPlay: Bool
-        let onAvailable: @MainActor () -> Void
     }
 
     private struct FreePlayer {
@@ -159,9 +146,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
     public var onDecoderBusy: (@MainActor (_ livePlayers: Int, _ replaced: Bool) -> Void)?
     private let clock: () -> TimeInterval
     private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
-    /// Runs a task on the next main-queue turn: a waiter's `onAvailable`, never inside the call
-    /// that freed its slot.
-    private let post: (@escaping @MainActor () -> Void) -> Void
     private var trimScheduled = false
     private let makeItem: @MainActor (URL) -> AVPlayerItem
     private let releaseItem: @MainActor (AVPlayerItem) -> Void
@@ -172,9 +156,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
     private var holders: [String: Holder] = [:]
     private var free: [FreePlayer] = []
     private var evictionObservers: [String: [UUID: @MainActor () -> Void]] = [:]
-    private var waiters: [Waiter] = []
-    /// Keys woken from the (unused) queue until they borrow or cancel.
-    private var reserved: [String] = []
     /// The playhead of a key whose player a decoder-busy replacement took (decision 2a), for that
     /// key's next borrow of the same URL. Dropped at that key's next borrow. At most
     /// `keptPlayheadLimit` entries, the oldest dropped first (N8).
@@ -189,9 +170,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, task in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { task() } }
-        },
-        post: @escaping (@escaping @MainActor () -> Void) -> Void = { task in
-            DispatchQueue.main.async { MainActor.assumeIsolated { task() } }
         },
         makeItem: @escaping @MainActor (URL) -> AVPlayerItem,
         releaseItem: @escaping @MainActor (AVPlayerItem) -> Void = { item in
@@ -208,7 +186,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
         self.onDecoderBusy = onDecoderBusy
         self.clock = clock
         self.schedule = schedule
-        self.post = post
         self.makeItem = makeItem
         self.releaseItem = releaseItem
         self.makePlayer = makePlayer
@@ -236,11 +213,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
             existing.seq = seq
             existing.holds.append(priority)
             holders[key] = existing
-            leaveQueue(key)
             if repointed { notifyEvicted(key) }
             return existing.player
         }
-        defer { leaveQueue(key) }
         // Where a replacement left this key's last player (decision 2a); the surface's own start
         // still wins over it (OD-22).
         let evictedMs = evictedResume.removeValue(forKey: key).flatMap { $0.url == url ? $0.ms : nil }
@@ -289,7 +264,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
             player: player, key: key, url: holder.url, finished: Self.isFinished(player.avPlayer),
             parkedAt: parked ? now : nil, freedAt: now))
         scheduleTrim(after: Self.parkSeconds)
-        wakeWaiters()
     }
 
     /// `key`'s player failed because no decoder is free (`VideoFailure.decoderBusy`). With
@@ -347,7 +321,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
         guard let holder = holders[key], holder.player === player else { return }
         holders[key] = nil
         destroy(player)
-        wakeWaiters()
     }
 
     /// Calls `handler` if `key`'s player is evicted while the observer is registered.
@@ -375,7 +348,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
         idle.forEach { destroy($0.player) }
         let prevOnly = holders.filter { !$0.value.holds.isEmpty && $0.value.holds.allSatisfy { $0 == .viewerPrev } }
         for key in prevOnly.keys { evict(key: key) }
-        wakeWaiters()
     }
 
     /// The app entered the background: every free player lets go of its item, keeping its playhead
@@ -426,46 +398,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
         free.forEach { destroy($0.player) }
         holders.removeAll()
         free.removeAll()
-        waiters.removeAll()
-        reserved.removeAll()
         evictedResume.removeAll()
     }
 
     deinit {
         for observer in memoryPressureObservers { NotificationCenter.default.removeObserver(observer) }
-    }
-
-    /// Queues a surface for a player (kept, unused since 2026-11-13). `onAvailable` runs on a later
-    /// main-queue turn once `key` is not held; the surface then borrows again. It stays queued,
-    /// with its place, until a borrow of `key` succeeds or it calls `cancelWait`.
-    @MainActor
-    public func wait(
-        key: String, url: URL, priority: PoolPriority, wantsPlay: Bool, onAvailable: @escaping @MainActor () -> Void
-    ) -> UUID {
-        seq &+= 1
-        let token = UUID()
-        waiters.append(Waiter(token: token, key: key, url: url, seq: seq, wantsPlay: wantsPlay, onAvailable: onAvailable))
-        wakeWaiters()
-        return token
-    }
-
-    /// Moves a waiter between the wants-to-play and paused groups; it keeps its wait time.
-    @MainActor
-    public func updateWait(_ token: UUID, wantsPlay: Bool) {
-        guard let index = waiters.firstIndex(where: { $0.token == token }) else { return }
-        waiters[index].wantsPlay = wantsPlay
-    }
-
-    /// Leaves the queue (the surface closed). A slot reserved for it goes to the next waiter.
-    @MainActor
-    public func cancelWait(_ token: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.token == token }) else { return }
-        let key = waiters.remove(at: index).key
-        if !waiters.contains(where: { $0.key == key }) {
-            reserved.removeAll { $0 == key }
-            evictedResume[key] = nil
-        }
-        wakeWaiters()
     }
 
     /// The player `key` holds, if any. The story rail hands it to the viewer.
@@ -474,14 +411,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
     // MARK: - Test seams
 
     @MainActor var heldKeys: Set<String> { Set(holders.keys) }
-    /// The waiting keys in the order they would be woken.
-    @MainActor var queuedKeys: [String] { queue().map(\.key) }
     @MainActor var livePlayerCount: Int { holders.count + free.count }
     @MainActor func priority(of key: String) -> PoolPriority? { holders[key]?.priority }
     /// Every bookkeeping entry; bounded by the live players and the mounted surfaces (N8).
     @MainActor var bookkeepingCount: Int {
-        holders.count + free.count + evictionObservers.values.reduce(0) { $0 + $1.count } + waiters.count
-            + evictedResume.count
+        holders.count + free.count + evictionObservers.values.reduce(0) { $0 + $1.count } + evictedResume.count
     }
 
     /// Playheads kept for keys a replacement took (decision 2a).
@@ -494,36 +428,6 @@ public final class VideoPlayerPool: @unchecked Sendable {
         guard !trimScheduled else { return }
         trimScheduled = true
         schedule(delay) { [weak self] in self?.trimParked() }
-    }
-
-    /// Waiters in wake order: those that want to play first, then paused ones, each longest
-    /// waiting first.
-    private func queue() -> [Waiter] {
-        waiters.sorted { ($0.wantsPlay ? 0 : 1, $0.seq) < ($1.wantsPlay ? 0 : 1, $1.seq) }
-    }
-
-    /// Wakes every waiter not yet served on the next turn. A waiter whose key is held (re-pointed
-    /// away, N5) waits for that key to be let go, so two URLs never take turns re-pointing it.
-    @MainActor
-    private func wakeWaiters() {
-        for waiter in queue() {
-            guard holders[waiter.key] == nil, !reserved.contains(waiter.key) else { continue }
-            reserved.append(waiter.key)
-            log("Video player handed to a waiting video (key=\(waiter.key), url=\(waiter.url.lastPathComponent))")
-            let token = waiter.token
-            post { [weak self] in
-                // A surface that closed meanwhile has cancelled: nothing runs.
-                guard let self, let waiter = self.waiters.first(where: { $0.token == token }) else { return }
-                waiter.onAvailable()
-            }
-        }
-    }
-
-    /// A borrow of `key` succeeded: its waiters and its reservation are done.
-    @MainActor
-    private func leaveQueue(_ key: String) {
-        waiters.removeAll { $0.key == key }
-        reserved.removeAll { $0 == key }
     }
 
     /// The holder a decoder-busy `key` takes. Only a holder that can hold a decoder counts: one with

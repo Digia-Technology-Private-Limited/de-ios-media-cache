@@ -431,7 +431,7 @@ extension EngineTests {
 
         private func playheadPool(size: Int) -> VideoPlayerPool {
             VideoPlayerPool(
-                maxPlayers: size, clock: { 0 }, schedule: { _, _ in }, post: { _ in },
+                maxPlayers: size, clock: { 0 }, schedule: { _, _ in },
                 makeItem: { AVPlayerItem(url: $0) }, makePlayer: { DigiaVideoPlayer(player: PlayheadPlayer(playerItem: $0)) })
         }
 
@@ -796,7 +796,7 @@ extension EngineTests {
 // MARK: - Shared pool cases
 
 /// The Test Kit's pool decision table (`testkit/contracts/video-pool-cases.json`), run against the real
-/// pool with bare players, a turn queue run by hand, and every core's same expectations
+/// pool with bare players, and every core's same expectations
 /// (`testkit/contracts/video-pool.md`).
 private enum VideoPoolCases {
     nonisolated(unsafe) static let file: [String: Any]? = EngineTestkit.workspaceURL()
@@ -828,13 +828,11 @@ extension EngineTests {
             let capacity = poolConfig["decoderCapacity"] ?? 3
             let playheadMs = poolConfig["playheadMs"]
             var playerIds: [ObjectIdentifier: String] = [:]
-            var pending: [@MainActor () -> Void] = []
             var evicted: [String] = []
-            var woken: [String] = []
             var observed: Set<String> = []
             let pool = VideoPlayerPool(
                 maxPlayers: poolConfig["size"] ?? 3,
-                clock: { 0 }, schedule: { _, _ in }, post: { pending.append($0) },
+                clock: { 0 }, schedule: { _, _ in },
                 makeItem: { AVPlayerItem(url: $0) },
                 makePlayer: { item in
                     let player: AVPlayer = playheadMs.map { FixedPlayheadPlayer(playerItem: item, ms: $0) } ?? AVPlayer(playerItem: item)
@@ -882,11 +880,8 @@ extension EngineTests {
                 case "memoryPressure":
                     pool.onMemoryPressure()
                 case "turn":
-                    woken = []
-                    let tasks = pending
-                    pending = []
-                    tasks.forEach { $0() }
-                    if let expected = expect["woken"] as? [String] { #expect(woken == expected, "\(at)") }
+                    // A turn of the main queue: nothing is queued, so nothing is woken (`woken: []` holds).
+                    break
                 case "check":
                     if let held = expect["held"] as? Int { #expect(pool.heldKeys.count == held, "\(at) held") }
                     if let live = expect["live"] as? Int { #expect(pool.livePlayerCount == live, "\(at) live") }

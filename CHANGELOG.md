@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The pool's wait queue is gone. `VideoPlayerPool.wait(key:url:priority:wantsPlay:onAvailable:)`, `updateWait(_:wantsPlay:)`, `cancelWait(_:)` and the `post` parameter of `init` (only the queue's wake-up used it) are removed. No showing has waited since the live-player ceiling went (2026-11-13), none of the SDKs called them, and Android's pool has no queue either. Breaking only for a caller that used them.
+
 - `VideoShowingState` names match Android: `.pending` is only before the first borrow of the current URL, and `.waiting` is a showing that had a player and is on its still without one (its player was taken, its decoder was busy, or the OS reclaimed it), until it borrows again, fails or closes. Both used to read `.pending`, and `.waiting` was never produced. Behaviour is unchanged apart from the name: a consumer that treated `.pending` as "on the still" now sees `.waiting` after a loss.
 
 - Switching apps keeps warm players. Entering the background no longer destroys every free player and the story's previous-page hold, which left a user who came back after a few seconds on a cold rail and a cold back-swipe. `observeMemoryPressure()` now calls the new `VideoPlayerPool.onBackground()` there: every free player lets go of its item (the decoder is freed and the range cache stops downloading, the playhead is kept) but the player and every hold stay, and the next borrow resumes at the playhead. A memory warning still runs `onMemoryPressure()` and destroys them. Additive: `onBackground()`.
