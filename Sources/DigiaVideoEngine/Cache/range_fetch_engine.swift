@@ -78,6 +78,31 @@ private final class FetchCancellation: @unchecked Sendable {
     }
 }
 
+/// User-Agent sent on every range fetch. CDNs that vary their response on
+/// `Vary: User-Agent` (ImageKit is the known case) serve an iOS-unplayable
+/// `video/webm` to CFNetwork's default UA but playable MP4 to AVPlayer's own
+/// `AppleCoreMedia/...` UA, so identify the same way AVPlayer does. No
+/// de_workspace#181 doc pins a different value (the `DigiaEngage/1.0 (...)`
+/// convention in ai_docs covers image loads only), and a Digia-only value
+/// would keep getting the WebM response.
+internal let rangeFetchUserAgent = "AppleCoreMedia/1.0"
+
+/// Builds the request for one fetch. Pure (no network) so tests can assert
+/// the headers the engine sends.
+internal func rangeFetchRequest(url: URL, range: Range<Int64>?) -> URLRequest {
+    var request = URLRequest(url: url)
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    request.setValue(rangeFetchUserAgent, forHTTPHeaderField: "User-Agent")
+    if let range {
+        if range.upperBound == Int64.max {
+            request.setValue("bytes=\(range.lowerBound)-", forHTTPHeaderField: "Range")
+        } else {
+            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        }
+    }
+    return request
+}
+
 /// Bridges `URLSessionDataDelegate` callbacks, which arrive as OS-sized `Data`
 /// chunks, into the `AsyncThrowingStream` contract the cache store consumes.
 /// All mutable state is guarded by `lock`: delegate callbacks arrive on the
@@ -209,15 +234,7 @@ public final class URLSessionRangeFetchClient: RangeFetchClient, @unchecked Send
 
     public func fetch(url: URL, range: Range<Int64>?) async throws -> RangeFetchResponse {
         try Task.checkCancellation()
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if let range {
-            if range.upperBound == Int64.max {
-                request.setValue("bytes=\(range.lowerBound)-", forHTTPHeaderField: "Range")
-            } else {
-                request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
-            }
-        }
+        let request = rangeFetchRequest(url: url, range: range)
         // A per-fetch session delivers OS-sized `Data` chunks straight to the
         // delegate instead of one byte per async hop (`AsyncBytes`). It copies
         // this client's configuration, so injected test protocol classes and

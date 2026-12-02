@@ -1,0 +1,16 @@
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/cache_action.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/cached_media_file.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/loading_request_worker.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/media_content_info.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/media_range_cache_store.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/media_resource_loader.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/range_fetch_engine.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/range_index_store.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/url_asset_loader.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/DigiaVideoPlayer.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/MediaVideoItem.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/StoryDownloadPlan.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoFailure.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoPlayerPool.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoShowing.swift
+/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoWarm.swift

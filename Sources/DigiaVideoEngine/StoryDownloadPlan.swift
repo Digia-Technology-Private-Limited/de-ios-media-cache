@@ -378,7 +378,7 @@ public final class StoryPlanDriver {
                     onWarm(delivered, ProcessInfo.processInfo.systemUptime - began)
                 }
                 self?.tasks[index] = nil
-                self?.warmed.insert(index)
+                if delivered > 0 { self?.warmed.insert(index) }
             }
         }
     }

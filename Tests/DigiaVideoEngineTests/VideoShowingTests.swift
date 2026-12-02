@@ -43,14 +43,14 @@ extension EngineTests {
         // Guards the `replaceForDecoderBusy` branch in `decoderBusy`: before the item is ready the showing
         // takes the other video's player and plays on a new item, with no failure.
         @Test("rule 2: decoder busy at open takes another video's player and plays on, with no failure")
-        func decoderBusyReplaces() throws {
+        func decoderBusyReplaces() async throws {
             let pool = pool(size: 3)
             let other = showing(pool)
             other.show(VideoShowingSpec(url: url(0), key: "a", autoplay: false))
             let video = showing(pool)
             var failures: [VideoShowingFailure] = []
             video.onFailure = { failures.append($0) }
-            video.show(VideoShowingSpec(url: url(1), key: "b"))
+            video.show(VideoShowingSpec(url: url(1), key: "b", loop: true, muted: true, volume: 0.5))
             let player = try #require(video.player)
             let failedItem = player.avPlayer.currentItem
 
@@ -62,6 +62,17 @@ extension EngineTests {
             #expect(player.avPlayer.currentItem !== failedItem)
             #expect(failures.isEmpty)
             #expect(video.failure == nil)
+            // The swap adopts a new item, which resets the player to volume 1, unmuted and not
+            // looping: the authored mute, volume and loop are put back, as in `attemptBorrow`.
+            #expect(player.avPlayer.isMuted, "muted stays muted after the recovery swap")
+            #expect(player.avPlayer.volume == 0.5, "the authored volume survives the recovery swap")
+            var ended = 0
+            video.onEnded = { ended += 1 }
+            NotificationCenter.default.post(
+                name: .AVPlayerItemDidPlayToEndTime, object: player.avPlayer.currentItem)
+            #expect(
+                await waitUntilEngine(timeout: 0.5) { ended > 0 } == false,
+                "looping survives the recovery swap: the end restarts instead of ending")
             video.close()
             other.close()
         }
@@ -295,7 +306,7 @@ extension EngineTests {
         }
 
         // SHOW-19 (the double-background part at the end)
-        // Guards `resumeWhenActive = ... rate > 0` in `setAppActive`, and `guard !appPaused` in its first branch.
+        // Guards `resumeWhenActive = wantsPlaying ...` in `setAppActive`, and `guard !appPaused` in its first branch.
         @Test("rule 8: the background pauses what played; the foreground resumes only that", .enabled(if: testkitAvailable, testkitSkipReason))
         func backgroundResumesOnlyWhatItPaused() async throws {
             let pool = pool(size: 2)
@@ -324,6 +335,27 @@ extension EngineTests {
             #expect(await waitUntilEngine { playingPlayer.avPlayer.rate != 0 }, "a second background signal kept the resume flag")
             playing.close()
             paused.close()
+        }
+
+        // Guards `resumeWhenActive = wantsPlaying ...` in `setAppActive`: an autoplay video
+        // backgrounded before its item is ready (its rate is still 0, so the old rate check read
+        // it as "not playing") still resumes in the foreground instead of freezing.
+        @Test("rule 8: an autoplay video backgrounded while still loading resumes in the foreground", .enabled(if: testkitAvailable, testkitSkipReason))
+        func backgroundWhileLoadingResumes() async throws {
+            let pool = pool(size: 1)
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: movie, key: "a", autoplay: true))
+            let player = try #require(video.player)
+            // No await before this point: readiness lands on a later main-queue turn, so the
+            // item deterministically is not ready yet even though the video wants to play.
+            #expect(video.wantsPlaying)
+            #expect(player.avPlayer.rate == 0)
+
+            video.setAppActive(false)
+            video.setAppActive(true)
+
+            #expect(await waitUntilEngine { player.avPlayer.rate != 0 }, "it resumes once ready instead of freezing")
+            video.close()
         }
 
         // Guards `if !spec.hasStill` and the first-frame cancel.

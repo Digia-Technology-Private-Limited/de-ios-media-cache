@@ -1,0 +1,117 @@
+{
+  "": {
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/primary.swiftdeps"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/cache_action.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cache_action.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cache_action.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cache_action~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cache_action.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cache_action.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/cached_media_file.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cached_media_file.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cached_media_file.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cached_media_file~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cached_media_file.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/cached_media_file.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/loading_request_worker.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/loading_request_worker.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/loading_request_worker.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/loading_request_worker~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/loading_request_worker.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/loading_request_worker.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/media_content_info.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_content_info.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_content_info.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_content_info~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_content_info.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_content_info.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/media_range_cache_store.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_range_cache_store.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_range_cache_store.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_range_cache_store~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_range_cache_store.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_range_cache_store.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/media_resource_loader.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_resource_loader.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_resource_loader.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_resource_loader~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_resource_loader.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/media_resource_loader.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/range_fetch_engine.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_fetch_engine.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_fetch_engine.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_fetch_engine~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_fetch_engine.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_fetch_engine.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/range_index_store.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_index_store.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_index_store.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_index_store~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_index_store.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/range_index_store.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/Cache/url_asset_loader.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/url_asset_loader.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/url_asset_loader.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/url_asset_loader~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/url_asset_loader.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/url_asset_loader.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/DigiaVideoPlayer.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/DigiaVideoPlayer.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/DigiaVideoPlayer.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/DigiaVideoPlayer~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/DigiaVideoPlayer.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/DigiaVideoPlayer.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/MediaVideoItem.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/MediaVideoItem.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/MediaVideoItem.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/MediaVideoItem~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/MediaVideoItem.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/MediaVideoItem.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/StoryDownloadPlan.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/StoryDownloadPlan.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/StoryDownloadPlan.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/StoryDownloadPlan~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/StoryDownloadPlan.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/StoryDownloadPlan.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoFailure.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoFailure.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoFailure.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoFailure~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoFailure.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoFailure.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoPlayerPool.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoPlayerPool.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoPlayerPool.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoPlayerPool~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoPlayerPool.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoPlayerPool.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoShowing.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoShowing.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoShowing.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoShowing~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoShowing.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoShowing.dia"
+  },
+  "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/Sources/DigiaVideoEngine/VideoWarm.swift": {
+    "dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoWarm.d",
+    "object": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoWarm.swift.o",
+    "swiftmodule": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoWarm~partial.swiftmodule",
+    "swift-dependencies": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoWarm.swiftdeps",
+    "diagnostics": "/private/tmp/claude-501/-Users-ram-Digia-de-workspace/26a58165-29ab-4d9e-9119-766dcde2fd11/scratchpad/worktrees/mc-fix-write-failure-fd-leak/.build/arm64-apple-macosx/debug/DigiaVideoEngine.build/VideoWarm.dia"
+  }
+}

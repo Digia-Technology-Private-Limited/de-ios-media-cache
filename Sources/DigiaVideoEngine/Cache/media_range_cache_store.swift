@@ -205,6 +205,12 @@ public actor MediaRangeCacheStore {
     /// simulator run); that request continues this fetch instead of fetching the bytes again.
     private static let orphanGraceNanoseconds: UInt64 = 2_000_000_000
 
+    /// Local-hit disk reads are split into chunks of at most this size, so serving a fully
+    /// cached video never holds the whole file in memory at once. Matches the 64 KiB batching
+    /// `URLSessionRangeFetchClient.streamResponse` uses for network chunks
+    /// (`range_fetch_engine.swift`).
+    private static let localReadChunkBytes: Int64 = 64 * 1_024
+
     public init(folder: URL, maxBytes: Int64 = MediaRangeCacheStore.defaultMaxBytes, client: (any RangeFetchClient)? = nil) {
         self.folder = folder
         self.maxBytes = max(maxBytes, 1)
@@ -258,6 +264,13 @@ public actor MediaRangeCacheStore {
         if let info = entry.index.contentInfo {
             onResponse(info)
         }
+        // An open-ended read that joins an in-flight bounded fetch keeps that
+        // fetch's window; the fetch can then finish cleanly at its boundary
+        // with only part of the resource delivered. `tail` resumes such a
+        // reader to the real end instead of returning a short clean EOF.
+        // Bounded warm-only callers never enter this branch, so they are
+        // unaffected.
+        var tail: (cursor: Int64, remaining: Int64)?
         if length == nil, !entry.index.contentInfo.hasKnownLengthOrMissing {
             // Total unknown: emit the stored run from `start`, then fetch the
             // tail open-ended. (A stored info with unknown length counts as
@@ -266,14 +279,21 @@ public actor MediaRangeCacheStore {
             if prefixEnd > start, let prefix = entry.read(offset: start, length: prefixEnd - start), !prefix.isEmpty {
                 onData(prefix)
             }
-            _ = try await fetchRemote(url: url, key: key, offset: max(start, prefixEnd), length: nil, onResponse: onResponse, onData: onData)
-            entry.persist()
-            evictIfNeeded()
-            return
+            let fetchOffset = max(start, prefixEnd)
+            let fetched = try await fetchRemote(url: url, key: key, offset: fetchOffset, length: nil, onResponse: onResponse, onData: onData)
+            if let total = entry.index.contentInfo?.contentLength, total >= 0, fetchOffset + fetched < total {
+                tail = (fetchOffset + fetched, total - (fetchOffset + fetched))
+            } else {
+                entry.persist()
+                evictIfNeeded()
+                return
+            }
         }
 
         var remaining: Int64
-        if let length {
+        if let tail {
+            remaining = tail.remaining
+        } else if let length {
             guard length > 0 else { return }
             remaining = Int64(length)
         } else {
@@ -287,7 +307,7 @@ public actor MediaRangeCacheStore {
             guard remaining > 0 else { return }
         }
 
-        var cursor = start
+        var cursor = tail?.cursor ?? start
         serveLoop: while remaining > 0 {
             try Task.checkCancellation()
             let actions = planCacheActions(
@@ -298,18 +318,29 @@ public actor MediaRangeCacheStore {
             guard let first = actions.first else { break }
             switch first.kind {
             case .local:
+                // Bounded reads: a fully cached multi-MB video must not be loaded
+                // in one allocation. Each chunk is seeked explicitly, so the
+                // concatenation delivered via `onData` is byte-for-byte the
+                // single-shot read this replaced.
                 let wanted = first.length ?? remaining
-                guard let data = entry.read(offset: first.offset, length: wanted), !data.isEmpty else {
-                    entry.removeFragments(overlapping: first.offset ..< first.offset + wanted)
-                    continue
+                var served: Int64 = 0
+                while served < wanted {
+                    try Task.checkCancellation()
+                    let size = min(wanted - served, Self.localReadChunkBytes)
+                    guard let chunk = entry.read(offset: first.offset + served, length: size), !chunk.isEmpty else {
+                        entry.removeFragments(overlapping: first.offset + served ..< first.offset + wanted)
+                        break
+                    }
+                    onData(chunk)
+                    served += Int64(chunk.count)
+                    if Int64(chunk.count) < size {
+                        entry.removeFragments(overlapping: first.offset + served ..< first.offset + wanted)
+                        break
+                    }
                 }
-                onData(data)
-                let advanced = Int64(data.count)
-                cursor += advanced
-                remaining -= advanced
-                if advanced < wanted {
-                    entry.removeFragments(overlapping: first.offset + advanced ..< first.offset + wanted)
-                }
+                guard served > 0 else { continue }
+                cursor += served
+                remaining -= served
             case .remote:
                 let fetched = try await fetchRemote(
                     url: url,
@@ -360,7 +391,20 @@ public actor MediaRangeCacheStore {
 
     private func release(_ key: String) {
         let count = active[key, default: 0] - 1
-        active[key] = count > 0 ? count : nil
+        if count > 0 {
+            active[key] = count
+            return
+        }
+        active[key] = nil
+        // No serve or fetch is using this entry: drop its file handle so idle
+        // entries don't pile up FDs toward iOS's 256 soft limit. The handle
+        // reopens lazily on next access; bytes and index are untouched.
+        files[key]?.close()
+    }
+
+    /// Whether the entry for `url` currently holds its OS file handle. Test hook.
+    internal func isHandleOpen(for url: URL) -> Bool {
+        files[mediaCacheKey(for: url)]?.isHandleOpen ?? false
     }
 
     /// Fetches one missing range and returns the number of requested-window bytes
@@ -447,7 +491,8 @@ public actor MediaRangeCacheStore {
     /// exceeding the per-entry cap), and hands each reader the bytes of its own
     /// window. A server that ignores Range answers 200 with the whole body, which
     /// is saved as one complete file. Local I/O failures degrade to pass-through
-    /// serving instead of failing playback. With no reader left, the fetch stops
+    /// serving instead of failing playback, and mark the entry unwritable so
+    /// later fetches skip persisting it. With no reader left, the fetch stops
     /// at the first byte that is already stored.
     private func runFetch(fetchID: UInt64, url: URL) async {
         guard let fetch = fetches[fetchID] else { return }
@@ -485,7 +530,7 @@ public actor MediaRangeCacheStore {
 
             var cursor = result.rangeSupported ? offset : 0
             fetch.cursor = cursor
-            var writable = entry.maxStoredEnd <= maxBytes
+            var writable = entry.isWritable && entry.maxStoredEnd <= maxBytes
             for try await chunk in result.chunks {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
@@ -493,7 +538,15 @@ public actor MediaRangeCacheStore {
                 cursor += Int64(chunk.count)
                 if writable {
                     if entry.maxStoredEnd + Int64(chunk.count) <= maxBytes {
-                        try entry.write(chunk, at: chunkStart)
+                        do {
+                            try entry.write(chunk, at: chunkStart)
+                        } catch {
+                            // Local I/O failure (ENOSPC, purged Caches dir): stop
+                            // persisting this entry but keep serving the bytes
+                            // already fetched from the network.
+                            writable = false
+                            entry.markUnwritable()
+                        }
                     } else {
                         writable = false
                     }
