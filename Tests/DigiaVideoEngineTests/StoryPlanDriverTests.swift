@@ -348,26 +348,35 @@ extension EngineTests {
         }
 
         // DRV-03
-        // Guards `self?.warmed.insert(index)` after a warm that delivered nothing in `updateBytes`: a failed
-        // warm counts as done for as long as the window names it; only leaving and returning tries again.
-        @Test("a failed warm is retried only when the window changes")
-        func aFailedWarmIsRetriedOnlyWhenTheWindowChanges() async {
-            let probe = WarmProbe(immediate: 0)
-            let driver = driver(probe)
-            apply(driver, [.firstBytes(index: 2)])
-            #expect(await waitUntilEngine(timeout: 2) { probe.voted == 1 })
-
-            apply(driver, [.firstBytes(index: 2)])
+        // Guards the `delivered > 0` gate ahead of `warmed.insert(index)` in `updateBytes`: a warm that
+        // delivered nothing is not marked done, so the same window tries it again; a warm that delivered
+        // bytes still counts as done until its index leaves the window.
+        @Test("a failed warm is retried in the same window, a completed one is not")
+        func aFailedWarmIsRetriedInTheSameWindow() async {
+            let failedProbe = WarmProbe(immediate: 0)
+            let failedDriver = driver(failedProbe)
+            apply(failedDriver, [.firstBytes(index: 2)])
+            #expect(await waitUntilEngine(timeout: 2) { failedProbe.voted == 1 })
             await settle()
-            #expect(probe.started == [remote[2]], "the same window does not retry")
 
-            apply(driver, [.firstBytes(index: 3)])
-            #expect(await waitUntilEngine(timeout: 2) { probe.voted == 2 })
-            apply(driver, [.firstBytes(index: 2)])
+            apply(failedDriver, [.firstBytes(index: 2)])
+            #expect(
+                await waitUntilEngine(timeout: 2) { failedProbe.started.count == 2 },
+                "zero bytes delivered, so the same window warms again")
+            failedDriver.cancelAll()
 
-            #expect(await waitUntilEngine(timeout: 2) { probe.started.count == 3 })
-            #expect(probe.started == [remote[2], remote[3], remote[2]])
-            driver.cancelAll()
+            let completedProbe = WarmProbe(immediate: storyFirstBytes)
+            let completedDriver = driver(completedProbe)
+            apply(completedDriver, [.firstBytes(index: 2)])
+            #expect(await waitUntilEngine(timeout: 2) { completedProbe.voted == 1 })
+            await settle()
+
+            apply(completedDriver, [.firstBytes(index: 2)])
+            await settle()
+            #expect(
+                completedProbe.started == [remote[2]],
+                "bytes were delivered, so the same window does not warm again")
+            completedDriver.cancelAll()
         }
 
         // DRV-04
