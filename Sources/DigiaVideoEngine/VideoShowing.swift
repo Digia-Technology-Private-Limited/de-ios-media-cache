@@ -92,7 +92,7 @@ public enum VideoShowingState: Equatable {
 ///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
 /// 7. `close` gives back the hold (or discards a player of its own key).
-/// 8. `setAppActive(false)` pauses what was playing; `true` resumes only that.
+/// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still.
 ///
 /// Main actor only.
@@ -193,13 +193,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if playing { player.play() } else { player.pause() }
     }
 
-    /// The app resigned or became active. Going inactive pauses what is playing, or about to play
-    /// once its start seek lands; coming back plays only that.
+    /// The app resigned or became active. Going inactive pauses what wants to play; coming
+    /// back plays only that.
     public func setAppActive(_ active: Bool) {
         if !active {
             guard !appPaused else { return }
             appPaused = true
-            resumeWhenActive = (player?.avPlayer.rate ?? 0) > 0 || (seekPending && wantsPlaying)
+            resumeWhenActive = wantsPlaying && player != nil
             player?.pause()
         } else {
             guard appPaused else { return }
