@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Testing
+import UIKit
 
 @testable import DigiaVideoEngine
 
@@ -363,6 +364,64 @@ extension EngineTests {
             #expect(prev.avPlayer.currentItem == nil)
             #expect(idleA.avPlayer.currentItem == nil && idleB.avPlayer.currentItem == nil)
             #expect(pool.livePlayerCount == 3)
+        }
+
+        // Guards `onBackground` and its wiring in `observeMemoryPressure`: a user who leaves for a moment
+        // comes back to warm players. A free player lets go of its item (through `releaseItem`, so the
+        // decoder is freed and the range cache stops) but stays, and so does the story's previous-page
+        // hold; the next borrow of that key gets the same player back, resuming at the old playhead.
+        // Fails if: `didEnterBackground` calls `onMemoryPressure` again, which destroys the player
+        // (`back !== player`) and takes the previous-page hold (`told == 1`, no held key).
+        @Test("entering the background keeps free players and the previous-page hold, and a borrow resumes", .enabled(if: testkitAvailable, testkitSkipReason))
+        func backgroundKeepsWarmPlayers() async throws {
+            var released: [AVPlayerItem] = []
+            let pool = VideoPlayerPool(
+                maxPlayers: 3, makeItem: { AVPlayerItem(url: $0) }, releaseItem: { released.append($0) })
+            pool.observeMemoryPressure()
+            let movie = try #require(movieFile)
+            let player = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            let prev = pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev)
+            let item = try #require(player.avPlayer.currentItem)
+            #expect(await seek(player, toSeconds: 3))
+            pool.giveBack(key: "card", player: player, priority: .onScreen)
+            var told = 0
+            _ = pool.observeEviction(of: "prev") { told += 1 }
+
+            NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+            #expect(await waitUntilEngine { player.avPlayer.currentItem == nil }, "the free player let go of its item")
+
+            #expect(released == [item], "through releaseItem, so its requests are cancelled")
+            #expect(pool.livePlayerCount == 2, "the free player stays")
+            #expect(pool.heldKeys == ["prev"])
+            #expect(told == 0, "the previous-page hold stays, and its holder is not told")
+            #expect(prev.avPlayer.currentItem != nil)
+
+            let back = pool.borrow(key: "card", url: movie, priority: .onScreen)
+            #expect(back === player, "the warm player, not a new one")
+            #expect(back.avPlayer.currentItem != nil, "with a new item")
+            let resumeMs = try #require(pool.takeResumeMs(for: "card", player: back))
+            #expect(abs(resumeMs - 3_000) <= 100, "at the playhead it was left at")
+        }
+
+        // Guards the memory-warning observer in `observeMemoryPressure`: a warning still takes everything
+        // `onMemoryPressure` takes, unlike the background.
+        // Fails if: `didReceiveMemoryWarning` calls `onBackground` instead: the free player stays and the
+        // previous-page hold is kept.
+        @Test("a memory warning destroys free players and the previous-page hold")
+        func memoryWarningStillDestroys() async {
+            let pool = pool(size: 3)
+            pool.observeMemoryPressure()
+            let free = pool.borrow(key: "free", url: url("f"), priority: .onScreen)
+            _ = pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev)
+            pool.giveBack(key: "free", player: free, priority: .onScreen)
+            var told = 0
+            _ = pool.observeEviction(of: "prev") { told += 1 }
+
+            NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+            #expect(await waitUntilEngine { pool.livePlayerCount == 0 }, "the free player and the previous page's were destroyed")
+
+            #expect(told == 1)
+            #expect(pool.heldKeys.isEmpty)
         }
 
         /// A bare player parked at a fixed playhead, so the pool keeps it when it takes the player.

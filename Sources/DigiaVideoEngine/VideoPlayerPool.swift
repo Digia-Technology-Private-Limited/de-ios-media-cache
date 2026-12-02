@@ -63,8 +63,8 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 /// - A freed player is paused and kept with its item: a remount under the same key and URL gets
 ///   it back where it was (rotation, swipe back; N2). A finished showing, or the same file under
 ///   another key, restarts at 0. After `parkSeconds` free it lets go of its item, so the range
-///   cache stops downloading a file nobody shows; a later borrow gets a new item and the surface
-///   resumes at the old playhead (`takeResumeMs`).
+///   cache stops downloading a file nobody shows (the same when the app enters the background); a
+///   later borrow gets a new item and the surface resumes at the old playhead (`takeResumeMs`).
 /// - Each hold carries its own rank; a key ranks as the highest of its current holds, so its
 ///   rank drops when a higher hold goes (OD-10, R2-06a).
 /// - A borrow of a held key with another URL re-points the player and tells every other holder
@@ -88,8 +88,10 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 ///   unused (owner, 2026-11-13): no showing waits any more. With no ceiling, a waiter whose key is
 ///   not held is woken at once.
 /// - An extra given back is parked, not destroyed, so a borrow in the next seconds reuses it;
-///   after `parkSeconds` it is destroyed while the pool is over its size. Memory pressure
-///   (`onMemoryPressure`) destroys idle players and the story's previous-page hold.
+///   after `parkSeconds` it is destroyed while the pool is over its size. A memory warning
+///   (`onMemoryPressure`) destroys idle players and the story's previous-page hold. Entering the
+///   background (`onBackground`) only lets free players go of their items, keeping the players and
+///   every hold, so a user who switches apps for a moment comes back to warm players.
 /// - Bookkeeping is bounded by the live players (N8), plus eviction observers, waiters and at most
 ///   `keptPlayheadLimit` playheads of taken keys.
 /// - One Digia video makes sound at a time: `sound` says which. The shared audio session follows
@@ -364,8 +366,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
 
     /// Memory pressure (OD-24): destroys every free and parked player, and takes back the players
     /// held only as the story's previous page (the plan borrows it again when it next plans).
-    /// Players anything else holds stay. The SDK calls it on a memory warning and on entering the
-    /// background.
+    /// Players anything else holds stay. The SDK calls it on a memory warning; entering the
+    /// background is `onBackground`.
     @MainActor
     public func onMemoryPressure() {
         let idle = free
@@ -374,6 +376,17 @@ public final class VideoPlayerPool: @unchecked Sendable {
         let prevOnly = holders.filter { !$0.value.holds.isEmpty && $0.value.holds.allSatisfy { $0 == .viewerPrev } }
         for key in prevOnly.keys { evict(key: key) }
         wakeWaiters()
+    }
+
+    /// The app entered the background: every free player lets go of its item, keeping its playhead
+    /// as `trimParked` does for an idle one, so the decoder is freed and the range cache stops
+    /// downloading a file nobody can see. The players themselves stay, and so does every hold
+    /// (the story's previous page too): a borrow after the app returns gets the same player with a
+    /// new item that resumes at the playhead (`takeResumeMs`). Held players are the showings' to
+    /// pause (`VideoShowing.setAppActive`). A memory warning is `onMemoryPressure`.
+    @MainActor
+    public func onBackground() {
+        for index in free.indices { letGoOfItem(at: index) }
     }
 
     /// Destroys parked players while the pool is over its size, oldest first, once each has been
@@ -395,17 +408,13 @@ public final class VideoPlayerPool: @unchecked Sendable {
             destroy(free.remove(at: oldest).player)
         }
         for index in free.indices {
-            guard let item = free[index].player.avPlayer.currentItem else { continue }
+            guard free[index].player.avPlayer.currentItem != nil else { continue }
             let idle = now - free[index].freedAt
             guard idle >= Self.parkSeconds else {
                 nextIn = min(nextIn ?? .infinity, Self.parkSeconds - idle)
                 continue
             }
-            let playhead = item.currentTime()
-            if playhead.isNumeric, playhead.seconds > 0 {
-                free[index].resumeMs = Int64(playhead.seconds * 1_000)
-            }
-            replaceItem(of: free[index].player.avPlayer, with: nil)
+            letGoOfItem(at: index)
         }
         if let nextIn { scheduleTrim(after: nextIn) }
     }
@@ -550,6 +559,18 @@ public final class VideoPlayerPool: @unchecked Sendable {
         )
     }
 
+    /// A free player lets go of its item and keeps its playhead for the next borrow of its key
+    /// and URL (`resumeMs`), which gets a new item. The player stays.
+    @MainActor
+    private func letGoOfItem(at index: Int) {
+        guard let item = free[index].player.avPlayer.currentItem else { return }
+        let playhead = item.currentTime()
+        if playhead.isNumeric, playhead.seconds > 0 {
+            free[index].resumeMs = Int64(playhead.seconds * 1_000)
+        }
+        replaceItem(of: free[index].player.avPlayer, with: nil)
+    }
+
     /// Memory pressure's eviction: keeps no playhead, since a story page always restarts (owner,
     /// R4-02); a kept entry would only push a taken video's out of the capped map.
     @MainActor
@@ -610,14 +631,19 @@ public final class VideoPlayerPool: @unchecked Sendable {
 }
 
 extension VideoPlayerPool {
-    /// Opt-in: a memory warning or the app entering the background calls `onMemoryPressure`
-    /// (OD-24). Observed for the process, so call it once for a pool that lives as long as the
-    /// process. The observers hold the pool weakly.
+    /// Opt-in (OD-24): a memory warning calls `onMemoryPressure`, and the app entering the
+    /// background calls `onBackground`. Observed for the process, so call it once for a pool that
+    /// lives as long as the process. The observers hold the pool weakly.
     public func observeMemoryPressure() {
-        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
-            memoryPressureObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.onMemoryPressure() }
-            })
-        }
+        memoryPressureObservers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onMemoryPressure() }
+        })
+        memoryPressureObservers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onBackground() }
+        })
     }
 }
