@@ -146,17 +146,21 @@ extension SlowNetworkSource {
     public func noteWarm(bytes: Int, elapsed: TimeInterval) {}
 }
 
-/// The one slow rule: slow = metered (expensive or constrained) OR the last measured warm
-/// throughput below `slowDownstreamKbps`; an unknown signal votes nothing. Android adds the OS
-/// link rate; iOS exposes none (platform limit), so that vote does not exist here. Kept free of
-/// `NWPath` itself so tests pin the rule without constructing a path (`NWPath` has no public
-/// initializer).
+/// The one slow rule: slow = Low Data Mode is on (`isConstrained`: the user asked this
+/// connection to use less data) OR the last measured warm throughput is below
+/// `slowDownstreamKbps`; an unknown signal votes nothing. `isExpensive` (any cellular link or
+/// hotspot) is accepted but does not vote: it says what the link costs, not how fast it is, and
+/// counting it kept the plan to the current page's player on every mobile-data connection,
+/// 5G included, so every swipe started cold. A genuinely slow mobile link is caught by the
+/// measurement instead. Android adds the OS link rate; iOS exposes none (platform limit), so
+/// that vote does not exist here. Kept free of `NWPath` itself so tests pin the rule without
+/// constructing a path (`NWPath` has no public initializer).
 public func slowNetworkFor(
     isExpensive: Bool,
     isConstrained: Bool,
     measuredKbps: Double? = nil
 ) -> Bool {
-    if isExpensive || isConstrained { return true }
+    if isConstrained { return true }
     if let measuredKbps, measuredKbps.isFinite, measuredKbps >= 0,
        measuredKbps < slowDownstreamKbps
     {
@@ -190,8 +194,9 @@ public final class SlowNetworkThroughput: @unchecked Sendable {
 }
 
 /// The live `SlowNetworkSource`: follows the device's network through `NWPathMonitor` and
-/// reports slow while the path is expensive or constrained, or while the last measured warm
-/// was slow. Starts satisfied-fast (not slow) until the first update and the first sample, so a
+/// reports slow while Low Data Mode is on (constrained), or while the last measured warm was
+/// slow; an expensive path (mobile data) is not slow.
+/// Starts satisfied-fast (not slow) until the first update and the first sample, so a
 /// cold start never holds back neighbour work; an unreadable path degrades to not-slow, never
 /// throws. One instance per process (`shared`), read by every viewer, so a
 /// measurement taken by one story helps the next.

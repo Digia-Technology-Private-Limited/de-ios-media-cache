@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Mobile data is no longer slow. `slowNetworkFor` and `PathSlowNetworkSource` counted `isExpensive` (any cellular link or hotspot) as slow, so `StoryDownloadPlan.plan(slowNetwork: true)` kept only the current page's player plus the next page's first bytes on every mobile-data connection, even 5G, and every swipe started cold. Slow is now Low Data Mode on (`isConstrained`) or the last warmed range measured below 1500 kbps; `isExpensive` alone votes nothing (the `isExpensive` parameter stays and is ignored). A consumer that treated a cellular link as slow now plans the full window there.
+
 - The pool's wait queue is gone. `VideoPlayerPool.wait(key:url:priority:wantsPlay:onAvailable:)`, `updateWait(_:wantsPlay:)`, `cancelWait(_:)` and the `post` parameter of `init` (only the queue's wake-up used it) are removed. No showing has waited since the live-player ceiling went (2026-11-13), none of the SDKs called them, and Android's pool has no queue either. Breaking only for a caller that used them.
 
 - `VideoShowingState` names match Android: `.pending` is only before the first borrow of the current URL, and `.waiting` is a showing that had a player and is on its still without one (its player was taken, its decoder was busy, or the OS reclaimed it), until it borrows again, fails or closes. Both used to read `.pending`, and `.waiting` was never produced. Behaviour is unchanged apart from the name: a consumer that treated `.pending` as "on the still" now sees `.waiting` after a loss.

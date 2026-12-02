@@ -3,9 +3,10 @@ import Testing
 
 @testable import DigiaVideoEngine
 
-// The slow rule (T8): exactly 1500 kbps is not slow, a NaN or negative rate votes nothing, a metered
-// path is slow (`NWPath` cannot be built), and a warm is measured in bits per second and only when it
-// was a real download. The core keeps one test that the viewer feeds its warms to the source.
+// The slow rule (T8): exactly 1500 kbps is not slow, a NaN or negative rate votes nothing, Low Data Mode
+// is slow but mobile data alone is not (`NWPath` cannot be built, so the rule is a pure function), and a
+// warm is measured in bits per second and only when it was a real download. The core keeps one test that
+// the viewer feeds its warms to the source.
 
 extension EngineTests {
     @Suite("Slow network", .tags(.media, .unit, .inline))
@@ -59,11 +60,29 @@ extension EngineTests {
             #expect(throughput.lastKbps != slow, "20 ms is a real measurement")
         }
 
-        // Fails if a metered path stops voting slow: the `isExpensive || isConstrained` line.
-        @Test("a metered path is slow whatever was measured")
-        func meteredIsSlow() {
-            #expect(slowNetworkFor(isExpensive: true, isConstrained: false, measuredKbps: 50_000))
+        // Fails if mobile data votes slow again: an `isExpensive ||` back in `slowNetworkFor`. Then every
+        // cellular connection, 5G included, plans only the current page's player and starts every
+        // swipe cold.
+        @Test("mobile data alone is not slow: expensive and fast, or expensive and unmeasured")
+        func expensiveAloneIsNotSlow() {
+            #expect(!slowNetworkFor(isExpensive: true, isConstrained: false, measuredKbps: 50_000))
+            #expect(!slowNetworkFor(isExpensive: true, isConstrained: false, measuredKbps: nil))
+        }
+
+        // Fails if a slow measurement stops counting on mobile data: the `if let measuredKbps` branch
+        // must still vote when the path is expensive (a genuinely slow cellular link is caught here).
+        @Test("a slow measurement is slow on mobile data too")
+        func expensiveButMeasuredSlowIsSlow() {
+            #expect(slowNetworkFor(isExpensive: true, isConstrained: false, measuredKbps: 400))
+        }
+
+        // Fails if Low Data Mode stops voting slow: the `if isConstrained { return true }` line, whatever
+        // was measured.
+        @Test("Low Data Mode is slow whatever was measured")
+        func constrainedIsSlow() {
+            #expect(slowNetworkFor(isExpensive: false, isConstrained: true, measuredKbps: 50_000))
             #expect(slowNetworkFor(isExpensive: false, isConstrained: true, measuredKbps: nil))
+            #expect(slowNetworkFor(isExpensive: true, isConstrained: true, measuredKbps: 50_000))
         }
     }
 }
