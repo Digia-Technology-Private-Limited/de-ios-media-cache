@@ -295,7 +295,7 @@ extension EngineTests {
         }
 
         // SHOW-19 (the double-background part at the end)
-        // Guards `resumeWhenActive = ... rate > 0` in `setAppActive`, and `guard !appPaused` in its first branch.
+        // Guards `resumeWhenActive = wantsPlaying ...` in `setAppActive`, and `guard !appPaused` in its first branch.
         @Test("rule 8: the background pauses what played; the foreground resumes only that", .enabled(if: testkitAvailable, testkitSkipReason))
         func backgroundResumesOnlyWhatItPaused() async throws {
             let pool = pool(size: 2)
@@ -324,6 +324,27 @@ extension EngineTests {
             #expect(await waitUntilEngine { playingPlayer.avPlayer.rate != 0 }, "a second background signal kept the resume flag")
             playing.close()
             paused.close()
+        }
+
+        // Guards `resumeWhenActive = wantsPlaying ...` in `setAppActive`: an autoplay video
+        // backgrounded before its item is ready (its rate is still 0, so the old rate check read
+        // it as "not playing") still resumes in the foreground instead of freezing.
+        @Test("rule 8: an autoplay video backgrounded while still loading resumes in the foreground", .enabled(if: testkitAvailable, testkitSkipReason))
+        func backgroundWhileLoadingResumes() async throws {
+            let pool = pool(size: 1)
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: movie, key: "a", autoplay: true))
+            let player = try #require(video.player)
+            // No await before this point: readiness lands on a later main-queue turn, so the
+            // item deterministically is not ready yet even though the video wants to play.
+            #expect(video.wantsPlaying)
+            #expect(player.avPlayer.rate == 0)
+
+            video.setAppActive(false)
+            video.setAppActive(true)
+
+            #expect(await waitUntilEngine { player.avPlayer.rate != 0 }, "it resumes once ready instead of freezing")
+            video.close()
         }
 
         // Guards `if !spec.hasStill` and the first-frame cancel.
