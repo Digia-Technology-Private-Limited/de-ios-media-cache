@@ -258,6 +258,13 @@ public actor MediaRangeCacheStore {
         if let info = entry.index.contentInfo {
             onResponse(info)
         }
+        // An open-ended read that joins an in-flight bounded fetch keeps that
+        // fetch's window; the fetch can then finish cleanly at its boundary
+        // with only part of the resource delivered. `tail` resumes such a
+        // reader to the real end instead of returning a short clean EOF.
+        // Bounded warm-only callers never enter this branch, so they are
+        // unaffected.
+        var tail: (cursor: Int64, remaining: Int64)?
         if length == nil, !entry.index.contentInfo.hasKnownLengthOrMissing {
             // Total unknown: emit the stored run from `start`, then fetch the
             // tail open-ended. (A stored info with unknown length counts as
@@ -266,14 +273,21 @@ public actor MediaRangeCacheStore {
             if prefixEnd > start, let prefix = entry.read(offset: start, length: prefixEnd - start), !prefix.isEmpty {
                 onData(prefix)
             }
-            _ = try await fetchRemote(url: url, key: key, offset: max(start, prefixEnd), length: nil, onResponse: onResponse, onData: onData)
-            entry.persist()
-            evictIfNeeded()
-            return
+            let fetchOffset = max(start, prefixEnd)
+            let fetched = try await fetchRemote(url: url, key: key, offset: fetchOffset, length: nil, onResponse: onResponse, onData: onData)
+            if let total = entry.index.contentInfo?.contentLength, total >= 0, fetchOffset + fetched < total {
+                tail = (fetchOffset + fetched, total - (fetchOffset + fetched))
+            } else {
+                entry.persist()
+                evictIfNeeded()
+                return
+            }
         }
 
         var remaining: Int64
-        if let length {
+        if let tail {
+            remaining = tail.remaining
+        } else if let length {
             guard length > 0 else { return }
             remaining = Int64(length)
         } else {
@@ -287,7 +301,7 @@ public actor MediaRangeCacheStore {
             guard remaining > 0 else { return }
         }
 
-        var cursor = start
+        var cursor = tail?.cursor ?? start
         serveLoop: while remaining > 0 {
             try Task.checkCancellation()
             let actions = planCacheActions(
