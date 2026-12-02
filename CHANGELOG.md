@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- One Digia video makes sound at a time. `VideoPlayerPool.sound` (`SoundOwner`) says which; a `VideoShowing` whose player is audible and playing claims it, and the video that loses it, or is refused it, is muted and told through the new `VideoShowing.onMutedByOther`. A story page and a change the user made take the sound from anyone; a mount, autoplay or resume never takes it from a user's choice. The shared `AVAudioSession` follows the owner (`SoundSession`): a session still at the system default becomes `.ambient` at the pool's first borrow, `.playback` (active) while a video is audible, and the host's own category again after; a category the host chose is left alone until a video is audible. Additive: `DigiaVideoPlayerObserver.videoPlayer(_:levelChangedVolume:muted:)` (default empty, sent from `setVolume` and `setMuted`), `DigiaVideoPlayer.isAudible`, `SoundOwner`, `SoundClaimant`.
+
 - One product: the range cache (`MediaRangeCacheStore`, `MediaResourceLoader`, `RangeFetchClient` and the rest) moves into the `DigiaVideoEngine` module, which is now the only SwiftPM product and pod. `DigiaMediaCache` (product, target, podspec) is gone; neither was published. Swift type names are unchanged, so consumers only swap `import DigiaMediaCache` for `import DigiaVideoEngine`.
 
 - Builds on Xcode 26.6 / Swift 6.3: the resource-loader delegate methods are public.

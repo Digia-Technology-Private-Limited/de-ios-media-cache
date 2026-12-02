@@ -242,6 +242,46 @@ extension EngineTests {
             player.release()
         }
 
+        private final class LevelRecorder: DigiaVideoPlayerObserver {
+            var levels: [String] = []
+            func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {
+                levels.append("\(volume)/\(muted)")
+            }
+        }
+
+        // Fails if: `notifyLevel()` is dropped from `setVolume` or `setMuted`, or a new item's reset
+        // (`resetState` in `adopt`) starts telling the observers a level: `VideoShowing` takes every level
+        // it did not write for the user's choice, and a reset is nobody's.
+        @Test("setVolume and setMuted tell the observers the level; a new item's reset does not")
+        func levelChangesAreReported() {
+            let player = DigiaVideoPlayer()
+            let recorder = LevelRecorder()
+            player.add(observer: recorder)
+
+            player.setVolume(0.4)
+            player.setMuted(true)
+            #expect(recorder.levels == ["0.4/false", "0.4/true"])
+
+            player.replace(item: AVPlayerItem(url: URL(string: "https://level.test/a.mp4")!))
+            #expect(recorder.levels.count == 2, "the reset to volume 1, unmuted, is not a level change")
+            #expect(player.avPlayer.volume == 1 && !player.avPlayer.isMuted)
+            player.release()
+        }
+
+        // Fails if: `isAudible` loses the volume above 0 or the unmuted condition.
+        @Test("a player is audible when it is neither muted nor at volume 0")
+        func audibleNeedsLevelAndNoMute() {
+            let player = DigiaVideoPlayer()
+            #expect(player.isAudible)
+            player.setVolume(0)
+            #expect(!player.isAudible)
+            player.setVolume(0.2)
+            #expect(player.isAudible)
+            player.setMuted(true)
+            #expect(!player.isAudible)
+            player.release()
+        }
+
         /// Ready for display when the test says, so a readiness hop can be replayed without real
         /// frames.
         private final class ReadyLayer: AVPlayerLayer {

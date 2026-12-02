@@ -92,6 +92,9 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 ///   (`onMemoryPressure`) destroys idle players and the story's previous-page hold.
 /// - Bookkeeping is bounded by the live players (N8), plus eviction observers, waiters and at most
 ///   `keptPlayheadLimit` playheads of taken keys.
+/// - One Digia video makes sound at a time: `sound` says which. The shared audio session follows
+///   it (`SoundSession`): a default session becomes `.ambient` at the first borrow, `.playback`
+///   while a video is audible, and the host's own category again after.
 ///
 /// All calls run on the main thread.
 public final class VideoPlayerPool: @unchecked Sendable {
@@ -146,6 +149,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
     public static let keptPlayheadLimit = 8
 
     public let maxPlayers: Int
+    /// Which video makes sound (at most one). The showings claim and release it.
+    public let sound: SoundOwner
+    let soundSession: SoundSession
     /// Called on every `replaceForDecoderBusy`, with the players alive at that moment (held and
     /// free) and whether another holder's player was taken; the SDK reports it as health.
     public var onDecoderBusy: (@MainActor (_ livePlayers: Int, _ replaced: Bool) -> Void)?
@@ -194,6 +200,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
         log: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.maxPlayers = max(1, maxPlayers)
+        let session = SoundSession()
+        soundSession = session
+        sound = SoundOwner(onOwnerChanged: { session.ownerChanged(hasOwner: $0) })
         self.onDecoderBusy = onDecoderBusy
         self.clock = clock
         self.schedule = schedule
@@ -207,6 +216,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// One hold on the player for `key`. Never refused: there is no live-player ceiling.
     @MainActor
     public func borrow(key: String, url: URL, priority: PoolPriority) -> DigiaVideoPlayer {
+        soundSession.prepare()
         seq &+= 1
         if var existing = holders[key] {
             let repointed = existing.url != url

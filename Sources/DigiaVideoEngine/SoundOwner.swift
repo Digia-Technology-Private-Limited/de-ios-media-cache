@@ -1,0 +1,90 @@
+import Foundation
+
+/// Something that can hold the sound: it is told when another claimant takes it.
+@MainActor
+public protocol SoundClaimant: AnyObject {
+    /// Another claimant took the sound. Called after the new owner is set, so asking `SoundOwner`
+    /// from inside it already sees the new owner.
+    func soundTaken()
+}
+
+/// Which Digia video makes sound: at most one at a time (`VideoPlayerPool.sound`). A video that
+/// becomes audible claims the sound; the claimant that held it is told and mutes itself.
+///
+/// - A claim for a reason of `.user` (a tap, the story viewer's own page) takes the sound from any
+///   owner.
+/// - A claim for `.authored` (a mount, autoplay, a resume) takes it only from an `.authored` owner,
+///   so a video that starts by itself never silences the one the user just turned on. It is refused
+///   instead, and the claimant stays muted.
+///
+/// The owner is held until it calls `release`, so a claimant must release when it stops being
+/// audible or lets go of its player. Main thread only. Never throws; claimants are compared by
+/// identity.
+@MainActor
+public final class SoundOwner {
+    public enum Reason: Sendable, Equatable {
+        /// The user asked for the sound.
+        case user
+        /// The content or the host did: a mount, autoplay, a resume.
+        case authored
+    }
+
+    private var owner: SoundClaimant?
+    private var reason: Reason = .authored
+    private var ownWrites = 0
+
+    /// Called when the sound goes from nobody to somebody (`true`) and back (`false`), and only
+    /// then, not when it passes from one claimant to another. The pool's audio session follows it.
+    public var onOwnerChanged: (@MainActor (_ hasOwner: Bool) -> Void)?
+
+    public nonisolated init(onOwnerChanged: (@MainActor (_ hasOwner: Bool) -> Void)? = nil) {
+        self.onOwnerChanged = onOwnerChanged
+    }
+
+    public var hasOwner: Bool { owner != nil }
+
+    /// Asks for the sound. True when `claimant` owns it afterwards. A claimant that already owns it
+    /// keeps it, and a `.user` claim then makes it a `.user` ownership.
+    @discardableResult
+    public func claim(_ claimant: SoundClaimant, reason: Reason) -> Bool {
+        if owner === claimant {
+            if reason == .user { self.reason = .user }
+            return true
+        }
+        guard let previous = owner else {
+            owner = claimant
+            self.reason = reason
+            onOwnerChanged?(true)
+            return true
+        }
+        if self.reason == .user, reason == .authored { return false }
+        // The new owner first: the previous one's reaction may ask who owns the sound.
+        owner = claimant
+        self.reason = reason
+        previous.soundTaken()
+        return true
+    }
+
+    /// `claimant` lets go. Nothing happens unless it is the owner.
+    public func release(_ claimant: SoundClaimant) {
+        guard owner === claimant else { return }
+        owner = nil
+        onOwnerChanged?(false)
+    }
+
+    // MARK: - Showings of one pool
+
+    /// The owner, for a showing to tell whether it shares its player with it.
+    var currentOwner: SoundClaimant? { owner }
+
+    /// A showing is writing a player's volume or mute itself: no showing of this pool takes the
+    /// change for the user's. Shared by all of them, because two showings can hold one player (a
+    /// rail card and the story page that took it over).
+    var isOwnWrite: Bool { ownWrites > 0 }
+
+    func ownWrite(_ body: () -> Void) {
+        ownWrites += 1
+        defer { ownWrites -= 1 }
+        body()
+    }
+}

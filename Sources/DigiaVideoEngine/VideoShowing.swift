@@ -94,6 +94,14 @@ public enum VideoShowingState: Equatable {
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still.
+/// 10. One Digia video makes sound at a time (`VideoPlayerPool.sound`). A showing whose player is
+///    audible (not muted, volume above 0) and playing claims the sound. The video that loses it to
+///    another, or is refused it, has its player muted and gets `onMutedByOther`. A story page and
+///    a change the user made (a level written by the controls, an update that turned the sound on)
+///    claim it as the user's choice and take it from anyone; anything else (a mount, autoplay, a
+///    resume) is authored and never takes it from a user's choice. A showing's own level writes
+///    are never taken for the user's. The sound is let go when the player stops being audible or
+///    playing, or is given back.
 ///
 /// Main actor only.
 @MainActor
@@ -114,6 +122,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// A showing that had a player is on its still without one: its player was taken, its decoder
     /// was busy, or the OS reclaimed it. Matches Android `Listener.onGiveUp`.
     public var onGiveUp: (() -> Void)?
+    /// Another Digia video took this showing's sound, or this showing tried to be audible and was
+    /// refused (rule 10). Its player is muted; the surface shows itself muted, without reporting a
+    /// click.
+    public var onMutedByOther: (() -> Void)?
 
     public static let defaultSpinnerDelay: TimeInterval = 0.4
 
@@ -143,6 +155,17 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private(set) var wantsPlaying = false
     private var appPaused = false
     private var resumeWhenActive = false
+    /// This showing owns the pool's sound.
+    private(set) var ownsSound = false
+    /// What the pool's `SoundOwner` holds for this showing (the showing itself is not a public
+    /// `SoundClaimant`).
+    private lazy var soundClaim = SoundClaim(self)
+
+    private final class SoundClaim: SoundClaimant {
+        private(set) weak var showing: VideoShowing?
+        init(_ showing: VideoShowing) { self.showing = showing }
+        func soundTaken() { showing?.soundTaken() }
+    }
 
     public init(pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay) {
         self.pool = pool
@@ -158,11 +181,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         }
         self.spec = spec
         if old.loop != spec.loop { player?.setLooping(spec.loop) }
+        var soundTurnedOn = false
         if old.volume != spec.volume || old.muted != spec.muted {
-            player?.setVolume(spec.volume)
-            player?.setMuted(spec.muted)
+            writeLevel(of: player, volume: spec.volume, muted: spec.muted)
+            soundTurnedOn = (old.muted && !spec.muted) || (old.volume <= 0 && spec.volume > 0)
         }
         if old.autoplay != spec.autoplay { setPlaying(spec.autoplay) }
+        syncSound(userAction: soundTurnedOn)
     }
 
     /// The view drew the player's first frame.
@@ -177,7 +202,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     public func setPlaying(_ playing: Bool) {
         wantsPlaying = playing
-        defer { refreshState() }
+        defer {
+            refreshState()
+            syncSound()
+        }
         // A still asked to play is shown again: it borrows (rule 4).
         if playing, player == nil, failure == nil {
             attemptBorrow()
@@ -201,6 +229,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             appPaused = true
             resumeWhenActive = wantsPlaying && player != nil
             player?.pause()
+            syncSound()
         } else {
             guard appPaused else { return }
             appPaused = false
@@ -263,9 +292,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         let eviction = pool.observeEviction(of: request.key) { [weak self] in self?.evicted() }
         lease = (request.key, spec.priority, eviction, request.own)
         player.add(observer: self)
-        // The volume first: setting it clears a mute.
-        player.setVolume(spec.volume)
-        player.setMuted(spec.muted)
+        writeLevel(of: player, volume: spec.volume, muted: spec.muted)
         player.setLooping(spec.loop)
         replacedThisGrant = false
         let lost = lostAtMs
@@ -319,6 +346,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// so the showing can borrow again when shown again.
     private func releaseLease() {
         let leaving = player
+        releaseSound()
         leaving?.remove(observer: self)
         unwatch()
         if let lease {
@@ -362,6 +390,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             Task { @MainActor in
                 guard let self, self.player?.avPlayer === player else { return }
                 self.refreshState()
+                self.syncSound()
                 guard self.failure == nil, !self.seekPending, !self.appPaused,
                       self.spec?.priority.isStage1 == false else { return }
                 let playing = player.timeControlStatus != .paused
@@ -383,6 +412,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The pool took the player back, or re-pointed it for another holder: the still shows again,
     /// and the showing borrows again only when shown again (rule 4).
     private func evicted() {
+        releaseSound()
         player?.remove(observer: self)
         unwatch()
         if let lease { pool.removeEvictionObserver(lease.eviction, for: lease.key) }
@@ -414,9 +444,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 statusObserver?.invalidate()
                 // A new item resets the player (volume 1, unmuted, no loop): put the authored
                 // state back, as `attemptBorrow` does.
-                // The volume first: setting it clears a mute.
-                fresh.setVolume(spec.volume)
-                fresh.setMuted(spec.muted)
+                writeLevel(of: fresh, volume: spec.volume, muted: spec.muted)
                 fresh.setLooping(spec.loop)
                 if let start = resumeAt {
                     seekPending = true
@@ -461,9 +489,70 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     public func videoPlayerDidEnd(_ player: DigiaVideoPlayer) {
         guard player === self.player else { return }
+        syncSound()
         onEnded?()
     }
 
+    /// A level written by anyone but a showing (the controls' mute button, a surface's own
+    /// chrome) is the user's choice (rule 10).
+    public func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {
+        guard player === self.player, !pool.sound.isOwnWrite else { return }
+        syncSound(userAction: true)
+    }
+
+    // MARK: - Sound
+
+    /// Writes the authored level: the volume first, since setting it clears a mute. A showing's own
+    /// write, never the user's.
+    private func writeLevel(of player: DigiaVideoPlayer?, volume: Float, muted: Bool) {
+        pool.sound.ownWrite {
+            player?.setVolume(volume)
+            player?.setMuted(muted)
+        }
+    }
+
+    /// Claims the sound when the player is audible and plays, and lets it go when it is not
+    /// (rule 10). `userAction`: the change that led here is the user's.
+    private func syncSound(userAction: Bool = false) {
+        let audible = failure == nil
+            && player.map { $0.isAudible && $0.avPlayer.timeControlStatus != .paused } == true
+        guard audible else {
+            releaseSound()
+            return
+        }
+        // An owner asked again by the user keeps the sound, now as the user's choice.
+        guard !ownsSound || userAction else { return }
+        let reason: SoundOwner.Reason = userAction || spec?.priority == .viewerPage ? .user : .authored
+        if pool.sound.claim(soundClaim, reason: reason) {
+            ownsSound = true
+        } else {
+            silencePlayer()
+            onMutedByOther?()
+        }
+    }
+
+    private func releaseSound() {
+        guard ownsSound else { return }
+        ownsSound = false
+        pool.sound.release(soundClaim)
+    }
+
+    /// Another claimant took the sound: this showing's player goes quiet.
+    private func soundTaken() {
+        ownsSound = false
+        silencePlayer()
+        onMutedByOther?()
+    }
+
+    /// Mutes the held player as the showing's own write. Not when another showing of the same
+    /// player owns the sound (a rail card and the story page that took its player over): muting
+    /// would silence that owner.
+    private func silencePlayer() {
+        guard let player else { return }
+        if let owner = pool.sound.currentOwner as? SoundClaim, let other = owner.showing,
+           other !== self, other.player === player { return }
+        pool.sound.ownWrite { player.setMuted(true) }
+    }
 }
 
 /// A rail card's player handed to the story viewer: one `.onScreen` hold the viewer's page takes
