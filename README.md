@@ -4,7 +4,7 @@ Internal video engine for **Digia Engage**: the byte-range disk cache (`Sources/
 the player pool, and the story download plan, in one module. This is consumed by
 `de_ios_core` and the Flutter plugin; applications should depend on Digia Engage, not this package directly.
 
-The implementation is a Swift 6 port derived from VIMediaCache (MIT). It stores partial byte
+The range cache is a Swift 6 port derived from VIMediaCache (MIT; see `NOTICE`). It stores partial byte
 ranges, shares an in-flight fetch among concurrent readers, persists a range index, and routes
 AVFoundation loading requests through `MediaResourceLoader`.
 

@@ -3,7 +3,7 @@ Pod::Spec.new do |s|
   s.version          = '0.1.0'
   s.summary          = 'Internal video engine (range cache, player pool, story download plan) for Digia Engage iOS.'
   s.homepage         = 'https://github.com/Digia-Technology-Private-Limited/de-ios-media-cache'
-  s.license          = { :type => 'MIT', :file => 'LICENSE' }
+  s.license          = { :type => 'BUSL-1.1', :file => 'LICENSE' }
   s.authors          = { 'Digia Engineering' => 'engg@digia.tech' }
   s.source           = {
     :git => 'https://github.com/Digia-Technology-Private-Limited/de-ios-media-cache.git',
