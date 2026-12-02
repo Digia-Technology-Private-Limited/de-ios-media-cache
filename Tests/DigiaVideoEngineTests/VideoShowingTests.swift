@@ -43,14 +43,14 @@ extension EngineTests {
         // Guards the `replaceForDecoderBusy` branch in `decoderBusy`: before the item is ready the showing
         // takes the other video's player and plays on a new item, with no failure.
         @Test("rule 2: decoder busy at open takes another video's player and plays on, with no failure")
-        func decoderBusyReplaces() throws {
+        func decoderBusyReplaces() async throws {
             let pool = pool(size: 3)
             let other = showing(pool)
             other.show(VideoShowingSpec(url: url(0), key: "a", autoplay: false))
             let video = showing(pool)
             var failures: [VideoShowingFailure] = []
             video.onFailure = { failures.append($0) }
-            video.show(VideoShowingSpec(url: url(1), key: "b"))
+            video.show(VideoShowingSpec(url: url(1), key: "b", loop: true, muted: true, volume: 0.5))
             let player = try #require(video.player)
             let failedItem = player.avPlayer.currentItem
 
@@ -62,6 +62,17 @@ extension EngineTests {
             #expect(player.avPlayer.currentItem !== failedItem)
             #expect(failures.isEmpty)
             #expect(video.failure == nil)
+            // The swap adopts a new item, which resets the player to volume 1, unmuted and not
+            // looping: the authored mute, volume and loop are put back, as in `attemptBorrow`.
+            #expect(player.avPlayer.isMuted, "muted stays muted after the recovery swap")
+            #expect(player.avPlayer.volume == 0.5, "the authored volume survives the recovery swap")
+            var ended = 0
+            video.onEnded = { ended += 1 }
+            NotificationCenter.default.post(
+                name: .AVPlayerItemDidPlayToEndTime, object: player.avPlayer.currentItem)
+            #expect(
+                await waitUntilEngine(timeout: 0.5) { ended > 0 } == false,
+                "looping survives the recovery swap: the end restarts instead of ending")
             video.close()
             other.close()
         }
