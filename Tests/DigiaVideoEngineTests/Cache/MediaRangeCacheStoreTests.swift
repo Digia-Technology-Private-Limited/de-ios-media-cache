@@ -479,6 +479,36 @@ struct MediaRangeCacheStoreTests {
         #expect(await waitUntil { await fake.didObserveCancellation() })
     }
 
+    // Guards the `tail` resume at the end of the `length == nil` branch in `serve`:
+    // an open-ended read that joins an in-flight bounded warm must continue past
+    // the warm's window once the total is known, not return a clean EOF there.
+    // The single line this protects is the `tail = ...` resume: reverting it to
+    // an unconditional return leaves the reader with exactly the warm's 512 KiB,
+    // so `data == body` fails.
+    @Test("open-ended read joining a bounded warm continues to the real end")
+    func openEndedReadJoiningBoundedWarmContinuesPastWarmBoundary() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let total: Int64 = 1_048_576
+        let warmLength: Int64 = 524_288
+        let body = patternBody(count: Int(total))
+        await fake.setBehavior(url: url, body: body)
+        // Hold the headers back so the open-ended read joins the warm's fetch
+        // while its cursor is still at 0.
+        await fake.setDelay(200_000_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        async let warm = store.warm(url: url, offset: 0, length: Int(warmLength))
+        #expect(await waitUntil { await fake.callCount() == 1 })
+        async let full = store.read(url: url, offset: 0, length: nil)
+        let (_, data) = try await (warm, full)
+
+        #expect(data == body)
+        let expected: [Range<Int64>?] = [0 ..< warmLength, warmLength ..< total]
+        #expect(await fake.recordedRanges() == expected)
+    }
+
     @Test("process-wide one store per folder")
     func sharedStorePerFolder() async {
         let folder = testFolder()
