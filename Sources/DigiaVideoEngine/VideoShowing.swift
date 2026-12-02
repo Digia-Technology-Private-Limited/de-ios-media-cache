@@ -52,10 +52,12 @@ public enum VideoShowingFailure: Equatable, Sendable {
 /// Where a showing is, the same five cases on every engine. `playing` and `paused` follow the
 /// player's `timeControlStatus` (a stall still counts as playing).
 public enum VideoShowingState: Equatable {
-    /// In the pool's queue, on its still. Not produced since 2026-11-13: no showing waits (the
-    /// pool's queue is kept unused); kept so the five cases match the other engines.
+    /// On its still with no player, after having one: its player was taken (a replacement, or a
+    /// re-point), its decoder was busy, or the OS reclaimed the decoder of a ready item. Until it
+    /// borrows again (`setPlaying(true)` or a new open), fails or closes (rule 4). Nothing queues
+    /// behind it: the name is Android's `VideoShowingState.Waiting`.
     case waiting
-    /// No player: borrowing, or on its still after its player was taken or its decoder was busy.
+    /// Before its first borrow of the current URL: no player yet, the still shows.
     case pending
     case playing(DigiaVideoPlayer)
     case paused(DigiaVideoPlayer)
@@ -79,15 +81,15 @@ public enum VideoShowingState: Equatable {
 /// 2. Decoder busy before the item was ready (`VideoFailure.decoderBusy`): with
 ///    `replaceOnDecoderBusy` the pool takes another video's player and this one plays on a new
 ///    item, from where it was. Otherwise, or with nothing to take, the hold goes back and the
-///    still shows (`pending`), with no failed box and no `onFailure`.
+///    still shows (`waiting`), with no failed box and no `onFailure`.
 /// 3. Wants to play: autoplay or the user (`setPlaying`, or a play or pause from the native
 ///    controls of a Stage-2 video, heard on the player's `timeControlStatus`). The end of the video is not a pause.
 /// 4. No player after eviction (the pool's eviction observer: a replacement took it, or a
 ///    re-point, R2-06c), or after decoder busy, or after the OS reclaimed the decoder of a ready
-///    item: the still shows and nothing is retried by itself. It borrows again only when shown
-///    again: `setPlaying(true)` (a tap, or autoplay turned on) or a new open. The playhead is
-///    kept (`takeResumeMs`, decision 2a). A plain update with the same spec does not borrow, so
-///    two videos never take turns taking each other's player.
+///    item: the still shows (`waiting`) and nothing is retried by itself. It borrows again only
+///    when shown again: `setPlaying(true)` (a tap, or autoplay turned on) or a new open. The
+///    playhead is kept (`takeResumeMs`, decision 2a). A plain update with the same spec does not
+///    borrow, so two videos never take turns taking each other's player.
 /// 5. Start: a Stage-2 video's kept playhead (taken, busy or reclaimed) wins over `startMs`, which
 ///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
@@ -137,6 +139,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// Where the player was when decoder busy made the showing give it back; the next borrow
     /// resumes there.
     private var lostAtMs: Int64?
+    /// The showing had a player and is on its still without one (evicted, decoder busy, reclaimed):
+    /// its state is `waiting`, not `pending`, until it borrows again, fails or closes.
+    private var lostPlayer = false
     /// A decoder-busy replacement was already made for the current grant: a second busy shows the
     /// still instead of taking another player.
     private var replacedThisGrant = false
@@ -253,6 +258,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private func reset() {
         releasePlayer()
         spec = nil
+        lostPlayer = false
         firstFrameShown = false
         failure = nil
         showSpinner = false
@@ -268,7 +274,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             // still means to play, so it reads as playing, not paused.
             next = player.avPlayer.timeControlStatus != .paused ? .playing(player) : .paused(player)
         } else {
-            next = .pending
+            next = lostPlayer ? .waiting : .pending
         }
         if next != state { state = next }
     }
@@ -289,6 +295,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         guard let spec, let request, lease == nil, player == nil else { return }
         defer { refreshState() }
         let player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
+        lostPlayer = false
         let eviction = pool.observeEviction(of: request.key) { [weak self] in self?.evicted() }
         lease = (request.key, spec.priority, eviction, request.own)
         player.add(observer: self)
@@ -423,6 +430,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         itemWasReady = false
         firstFrameShown = false
         showSpinner = false
+        lostPlayer = true
         refreshState()
         onGiveUp?()
     }
@@ -461,6 +469,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         lostAtMs = resumeAt
         firstFrameShown = false
         showSpinner = false
+        lostPlayer = true
         refreshState()
         onGiveUp?()
     }

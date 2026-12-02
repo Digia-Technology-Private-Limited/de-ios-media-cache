@@ -57,7 +57,7 @@ extension EngineTests {
             video.videoPlayer(player, didFail: .decoderBusy, error: nil)
 
             #expect(other.player == nil)
-            #expect(other.state == .pending)
+            #expect(other.state == .waiting)
             #expect(video.player === player)
             #expect(player.avPlayer.currentItem !== failedItem)
             #expect(failures.isEmpty)
@@ -93,7 +93,7 @@ extension EngineTests {
             video.videoPlayer(player, didFail: .decoderBusy, error: nil)
 
             #expect(video.player == nil)
-            #expect(video.state == .pending)
+            #expect(video.state == .waiting)
             #expect(failures.isEmpty)
             #expect(other.player != nil)
             #expect(pool.heldKeys == ["a"])
@@ -121,7 +121,7 @@ extension EngineTests {
 
             video.videoPlayer(player, didFail: .decoderBusy, error: nil)
             #expect(video.player == nil)
-            #expect(video.state == .pending)
+            #expect(video.state == .waiting)
             #expect(pool.heldKeys.count == 1, "the second busy took nobody: b's hold went back, one of a/c remains")
             #expect(reports == [true, false])
             video.close(); a.close(); c.close()
@@ -389,7 +389,7 @@ extension EngineTests {
             _ = pool.borrow(key: "shared", url: URL(string: url(1))!, priority: .onScreen)
 
             #expect(video.player == nil)
-            #expect(video.state == .pending)
+            #expect(video.state == .waiting)
         }
 
         // Guards the `reused.url != url` re-point in `VideoPlayerPool.borrow` as `show` reaches it (N5): a
@@ -457,6 +457,37 @@ extension EngineTests {
             #expect(invalid.state == .failed(.invalidURL))
             holder.close()
             #expect(holder.state == .pending)
+        }
+
+        // Guards `lostPlayer` in `refreshState` (Android `Pending` / `Waiting`): `pending` is only before the
+        // first borrow; once the showing had a player and is on its still without one (taken by another
+        // holder, or its decoder was busy) it is `waiting`, until it borrows again or closes.
+        // Fails if: `evicted` or the give-up in `decoderBusy` stops setting `lostPlayer` (`waiting` reads
+        // `pending`), or `reset` stops clearing it (a closed showing reads `waiting`).
+        @Test("state: pending before the first borrow, waiting after losing the player, until it borrows again or closes")
+        func waitingIsTheStillAfterLosingThePlayer() throws {
+            let pool = pool(size: 2)
+            let video = showing(pool)
+            #expect(video.state == .pending, "never borrowed")
+
+            video.show(VideoShowingSpec(url: url(0), key: "shared", autoplay: false))
+            let player = try #require(video.player)
+            #expect(video.state == .paused(player))
+
+            _ = pool.borrow(key: "shared", url: URL(string: url(1))!, priority: .onScreen)
+            #expect(video.player == nil)
+            #expect(video.state == .waiting, "its player was taken")
+
+            video.setPlaying(true)
+            let again = try #require(video.player, "shown again, it borrows")
+            #expect(video.state == .paused(again) || video.state == .playing(again))
+
+            video.videoPlayer(again, didFail: .decoderBusy, error: nil)
+            #expect(video.player == nil)
+            #expect(video.state == .waiting, "its decoder was busy and there was nothing to take")
+
+            video.close()
+            #expect(video.state == .pending, "closed: not waiting for anything")
         }
 
         // Guards `reset()` keeping `appPaused` when `open` replaces the showing (R1-05).
