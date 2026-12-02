@@ -407,6 +407,12 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             if let fresh = pool.replaceForDecoderBusy(key: lease.key, priority: lease.priority, replace: true) {
                 // The same player on a new item of the same URL.
                 statusObserver?.invalidate()
+                // A new item resets the player (volume 1, unmuted, no loop): put the authored
+                // state back, as `attemptBorrow` does.
+                // The volume first: setting it clears a mute.
+                fresh.setVolume(spec.volume)
+                fresh.setMuted(spec.muted)
+                fresh.setLooping(spec.loop)
                 if let start = resumeAt {
                     seekPending = true
                     pendingStartMs = start
