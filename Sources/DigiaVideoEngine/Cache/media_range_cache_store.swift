@@ -205,6 +205,12 @@ public actor MediaRangeCacheStore {
     /// simulator run); that request continues this fetch instead of fetching the bytes again.
     private static let orphanGraceNanoseconds: UInt64 = 2_000_000_000
 
+    /// Local-hit disk reads are split into chunks of at most this size, so serving a fully
+    /// cached video never holds the whole file in memory at once. Matches the 64 KiB batching
+    /// `URLSessionRangeFetchClient.streamResponse` uses for network chunks
+    /// (`range_fetch_engine.swift`).
+    private static let localReadChunkBytes: Int64 = 64 * 1_024
+
     public init(folder: URL, maxBytes: Int64 = MediaRangeCacheStore.defaultMaxBytes, client: (any RangeFetchClient)? = nil) {
         self.folder = folder
         self.maxBytes = max(maxBytes, 1)
@@ -298,18 +304,29 @@ public actor MediaRangeCacheStore {
             guard let first = actions.first else { break }
             switch first.kind {
             case .local:
+                // Bounded reads: a fully cached multi-MB video must not be loaded
+                // in one allocation. Each chunk is seeked explicitly, so the
+                // concatenation delivered via `onData` is byte-for-byte the
+                // single-shot read this replaced.
                 let wanted = first.length ?? remaining
-                guard let data = entry.read(offset: first.offset, length: wanted), !data.isEmpty else {
-                    entry.removeFragments(overlapping: first.offset ..< first.offset + wanted)
-                    continue
+                var served: Int64 = 0
+                while served < wanted {
+                    try Task.checkCancellation()
+                    let size = min(wanted - served, Self.localReadChunkBytes)
+                    guard let chunk = entry.read(offset: first.offset + served, length: size), !chunk.isEmpty else {
+                        entry.removeFragments(overlapping: first.offset + served ..< first.offset + wanted)
+                        break
+                    }
+                    onData(chunk)
+                    served += Int64(chunk.count)
+                    if Int64(chunk.count) < size {
+                        entry.removeFragments(overlapping: first.offset + served ..< first.offset + wanted)
+                        break
+                    }
                 }
-                onData(data)
-                let advanced = Int64(data.count)
-                cursor += advanced
-                remaining -= advanced
-                if advanced < wanted {
-                    entry.removeFragments(overlapping: first.offset + advanced ..< first.offset + wanted)
-                }
+                guard served > 0 else { continue }
+                cursor += served
+                remaining -= served
             case .remote:
                 let fetched = try await fetchRemote(
                     url: url,

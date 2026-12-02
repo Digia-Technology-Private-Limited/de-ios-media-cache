@@ -148,6 +148,33 @@ private func patternBody(count: Int) -> Data {
     Data((0 ..< count).map { UInt8($0 % 251) })
 }
 
+/// Counts and concatenates the chunks one `serve` call delivers via `onData`.
+/// A class (not an actor) because `onData` is synchronous; `Sendable` by lock.
+private final class ChunkTally: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks = 0
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        chunks += 1
+        data.append(chunk)
+    }
+
+    var bytes: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+
+    var chunkCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks
+    }
+}
+
 private func waitUntil(_ condition: @escaping () async -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(5)
     while await !condition() {
@@ -201,6 +228,32 @@ struct MediaRangeCacheStoreTests {
         let second = try await store.read(url: url, offset: 0, length: 64)
 
         #expect(first == second)
+        #expect(await fake.callCount() == 1)
+    }
+
+    @Test("open-ended local-hit read streams identical bytes in bounded chunks")
+    func openEndedLocalHitStreamsIdenticalBytes() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        // Spans several 64 KiB serve chunks, so the chunked local-hit path must
+        // deliver it in pieces while producing byte-identical output.
+        let body = patternBody(count: 200_000)
+        await fake.setBehavior(url: url, body: body)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        _ = try await store.read(url: url, offset: 0, length: body.count)
+        #expect(await fake.callCount() == 1)
+
+        let delivered = ChunkTally()
+        try await store.serve(
+            url: url, offset: 0, length: nil,
+            onResponse: { _ in },
+            onData: { delivered.append($0) }
+        )
+
+        #expect(delivered.bytes == body)
+        #expect(delivered.chunkCount > 1)
         #expect(await fake.callCount() == 1)
     }
 
