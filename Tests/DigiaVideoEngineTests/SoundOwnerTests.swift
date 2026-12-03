@@ -522,14 +522,15 @@ extension EngineTests {
 
             cardPlayer.avPlayer.isMuted = false
 
-            #expect(card.ownsSound)
+            // Taken once it lasts (`externalSettleDelay`).
+            #expect(await waitUntilEngine { card.ownsSound })
             #expect(!page.ownsSound)
             #expect(pageTold == 1)
             #expect(page.player?.avPlayer.isMuted == true)
 
             cardPlayer.avPlayer.isMuted = true
 
-            #expect(!card.ownsSound)
+            #expect(await waitUntilEngine { !card.ownsSound })
             #expect(!pool.sound.hasOwner)
             page.close(); card.close()
         }
@@ -554,9 +555,39 @@ extension EngineTests {
             return (a, b, bPlayer)
         }
 
+        // AVPlayer reports the rates written while it starts again some 20 ms later (a pause, a play,
+        // a pause read back as 0 → 1 → 0). Fails if: a start the player did not write inline is taken
+        // for AVKit's play before it settles (`nativeChanged`): the late 0 → 1 would be a `userPlay`,
+        // and the video the surface paused would play and take the user's sound.
+        @Test("the engine's own pause and play reported late are no AVKit play")
+        func replayedOwnRateIsNoUserPlay() async throws {
+            let pool = pool()
+            let owner = showing(pool), other = showing(pool)
+            owner.show(VideoShowingSpec(url: movie, key: "owner", muted: true, volume: 0.01))
+            let ownerPlayer = try #require(owner.player)
+            #expect(await waitUntilEngine { ownerPlayer.avPlayer.timeControlStatus != .paused })
+            owner.show(audible("owner"))
+            #expect(pool.sound.heldReason == .user)
+
+            other.show(audible("other"))
+            let otherPlayer = try #require(other.player)
+            #expect(await waitUntilEngine { otherPlayer.avPlayer.timeControlStatus != .paused })
+            other.setPlaying(false)
+            other.setPlaying(true)
+            other.setPlaying(false)
+            _ = await waitUntilEngine(timeout: 1) { false }
+
+            #expect(otherPlayer.avPlayer.timeControlStatus == .paused)
+            #expect(!other.wantsPlaying)
+            #expect(owner.ownsSound)
+            #expect(!ownerPlayer.avPlayer.isMuted)
+            owner.close(); other.close()
+        }
+
         // UP-01. Fails if: `DigiaVideoPlayer` stops observing `rate` (AVKit's play button never calls
-        // `play()`), or `videoPlayerPlayedByOther` stops calling `userPlay`: B's claim would be
-        // authored, refused by A's user claim, and B muted as it starts.
+        // `play()`), or `videoPlayerPlayedByOther` stops calling `userPlay`, or a showing claims while
+        // that play settles (`hasUnsettledNativeChange`): B's claim would be authored, refused by A's
+        // user claim, and B muted as it starts.
         @Test("AVKit's play on a paused unmuted video is the user's: it takes the sound from the user's owner")
         func avKitPlayIsTheUsers() async throws {
             let pool = pool()
@@ -575,6 +606,38 @@ extension EngineTests {
             #expect(bTold == 0)
             #expect(!bPlayer.avPlayer.isMuted)
             a.close(); b.close()
+        }
+
+        // SO-04, UP-04. AVPlayer reports a level written while it starts again some 20 ms later, its
+        // getter passing through the values written before (here the unmute before the mute). Fails
+        // if: `DigiaVideoPlayer` takes a level change it did not write inline for someone else's
+        // before it settles: the refused video's own unmute-then-mute reads as the user's unmute
+        // and takes the sound from the user's owner, which nobody then hears.
+        @Test("a refused video muted by its surface as it starts never takes the user's sound")
+        func replayedOwnLevelIsNotTheUsers() async throws {
+            let pool = pool()
+            let owner = showing(pool), refused = showing(pool)
+            var ownerTold = 0, refusedTold = 0
+            owner.onMutedByOther = { ownerTold += 1 }
+            refused.onMutedByOther = { refusedTold += 1 }
+            owner.show(VideoShowingSpec(url: movie, key: "owner", muted: true, volume: 0.01))
+            let ownerPlayer = try #require(owner.player)
+            #expect(await waitUntilEngine { ownerPlayer.avPlayer.timeControlStatus != .paused })
+            owner.show(audible("owner"))
+            #expect(owner.ownsSound)
+            #expect(pool.sound.heldReason == .user)
+
+            // The PiP: authored unmuted, refused as it starts; its surface then shows it muted.
+            refused.show(audible("refused"))
+            #expect(await waitUntilEngine { refusedTold == 1 })
+            refused.show(VideoShowingSpec(url: movie, key: "refused", muted: true, volume: 0.01))
+            _ = await waitUntilEngine(timeout: 1) { false }
+
+            #expect(owner.ownsSound)
+            #expect(ownerTold == 0)
+            #expect(!ownerPlayer.avPlayer.isMuted)
+            #expect(!refused.ownsSound)
+            owner.close(); refused.close()
         }
 
         // Fails if: `applyPlayState` writes the rate outside `writeRate`: the engine's own resume would

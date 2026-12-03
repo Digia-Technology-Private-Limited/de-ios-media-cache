@@ -27,11 +27,13 @@ public protocol DigiaVideoPlayerObserver: AnyObject {
     /// one: paused, volume 1, unmuted, no loop, speed 1, first frame armed again.
     func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?)
     /// `setVolume` or `setMuted` was called, by anyone, or `avPlayer.isMuted` or `volume` was
-    /// written straight (AVKit's controls), with the level the player has now. Not sent for the
-    /// reset that comes with a new item (that one is `didResetTo`).
+    /// written straight (AVKit's controls), with the level the player has now. A straight write is
+    /// sent once it has lasted `externalSettleDelay`. Not sent for the reset that comes with a new
+    /// item (that one is `didResetTo`).
     func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool)
     /// `avPlayer` was started from a stop by anyone but the player (AVKit's play button sets its
-    /// rate straight). Never sent for `play()`, a loop restart, a speed change or a stall.
+    /// rate straight), sent once it has lasted `externalSettleDelay`. Never sent for `play()`, a
+    /// loop restart, a speed change or a stall.
     func videoPlayerPlayedByOther(_ player: DigiaVideoPlayer)
 }
 
@@ -93,16 +95,20 @@ public final class DigiaVideoPlayer {
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
     private var itemObservation: NSKeyValueObservation?
-    /// `isMuted` and `volume` of the native player, so a level written past `setVolume` and
-    /// `setMuted` (the mute button of AVKit's controls) reaches the observers too.
-    private var levelObservations: [NSKeyValueObservation] = []
-    /// The player writes the level itself: its own KVO change is not reported again.
-    private var writingLevel = false
-    /// `rate` of the native player, so a play started past `play()` (AVKit's play button) reaches
-    /// the observers (`videoPlayerPlayedByOther`).
-    private var rateObservation: NSKeyValueObservation?
-    /// The player writes the rate itself: its own start is not someone else's.
-    private var writingRate = false
+    /// `isMuted`, `volume` and `rate` of the native player, so a level or a start written past the
+    /// player's methods (AVKit's controls) reaches the observers too.
+    private var nativeObservations: [NSKeyValueObservation] = []
+    /// The player writes the native state itself: its own KVO change is not someone else's.
+    private var writingOwn = false
+    /// The native state the player last wrote, or took as someone else's. AVPlayer reports writes
+    /// made while it starts again some 20 ms later, its getters passing through the values written
+    /// before, so only a difference from this that lasts `externalSettleDelay` is someone else's.
+    private var own = NativeState(volume: 1, muted: false, playing: false)
+    /// Waits for a native change the player did not write to settle (`nativeChanged`).
+    private var externalCheck: Task<Void, Never>?
+    /// How long a native change the player did not write must last to count as someone else's:
+    /// AVPlayer's late reports of the player's own writes come within a few tens of ms.
+    nonisolated static let externalSettleDelay: TimeInterval = 0.15
     /// The item the events and the output are attached to.
     private var attachedItem: AVPlayerItem?
     private var looping = false
@@ -139,39 +145,82 @@ public final class DigiaVideoPlayer {
                 self.adopt(player.currentItem)
             }
         }
-        // Inline on main, so the player's own writes are told apart by `writingLevel`.
-        let levelChanged: @Sendable (AVPlayer) -> Void = { [weak self] player in
+        own = nativeState
+        // Inline on main, so the player's own writes are told apart by `writingOwn`.
+        let changed: @Sendable (AVPlayer) -> Void = { [weak self] player in
             onMain { [weak self] in
-                guard let self, player === self.avPlayer, !self.writingLevel, !self.released else { return }
-                self.notifyLevel()
+                guard let self, player === self.avPlayer, !self.writingOwn, !self.released else { return }
+                self.nativeChanged()
             }
         }
-        levelObservations = [
-            player.observe(\.isMuted, options: [.new]) { player, _ in levelChanged(player) },
-            player.observe(\.volume, options: [.new]) { player, _ in levelChanged(player) },
+        nativeObservations = [
+            player.observe(\.isMuted, options: [.new]) { player, _ in changed(player) },
+            player.observe(\.volume, options: [.new]) { player, _ in changed(player) },
+            player.observe(\.rate, options: [.new]) { player, _ in changed(player) },
         ]
-        // Inline on main, so the player's own writes are told apart by `writingRate`.
-        rateObservation = player.observe(\.rate, options: [.old, .new]) { [weak self] player, change in
-            guard change.oldValue == 0, let rate = change.newValue, rate > 0 else { return }
-            onMain { [weak self] in
-                guard let self, player === self.avPlayer, !self.writingRate, !self.released else { return }
-                self.notify { $0.videoPlayerPlayedByOther(self) }
-            }
+    }
+
+    /// Writes the native rate as the player's own write.
+    private func writeRate(_ body: () -> Void) {
+        writeOwn(body)
+        own.playing = avPlayer.rate > 0
+    }
+
+    /// Writes the native level as the player's own write.
+    private func writeLevel(_ body: () -> Void) {
+        writeOwn(body)
+        own.volume = avPlayer.volume
+        own.muted = avPlayer.isMuted
+    }
+
+    private func writeOwn(_ body: () -> Void) {
+        writingOwn = true
+        defer { writingOwn = false }
+        body()
+    }
+
+    private var nativeState: NativeState {
+        NativeState(volume: avPlayer.volume, muted: avPlayer.isMuted, playing: avPlayer.rate > 0)
+    }
+
+    /// The native state changed and the player did not write it. Back at `own` it was the player's
+    /// own write reported late, and a check still waiting is dropped. Otherwise it is someone
+    /// else's once it lasts (`settleExternal`).
+    private func nativeChanged() {
+        let waited = externalCheck != nil
+        externalCheck?.cancel()
+        externalCheck = nil
+        guard nativeState != own else {
+            if waited { notifySettled() }
+            return
+        }
+        let delay = UInt64(Self.externalSettleDelay * 1_000_000_000)
+        externalCheck = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard let self, !Task.isCancelled, !self.released else { return }
+            self.externalCheck = nil
+            self.settleExternal()
         }
     }
 
-    /// Writes the native rate as the player's own write (`writingRate`).
-    private func writeRate(_ body: () -> Void) {
-        writingRate = true
-        defer { writingRate = false }
-        body()
+    /// Takes a lasting native change as someone else's: a new level is told
+    /// (`levelChangedVolume`), and so is a start (`videoPlayerPlayedByOther`). A stop is only taken.
+    private func settleExternal() {
+        let was = own, now = nativeState
+        own = now
+        if now.volume != was.volume || now.muted != was.muted { notifyLevel() }
+        if now.playing, !was.playing { notify { $0.videoPlayerPlayedByOther(self) } }
+        notifySettled()
     }
 
-    /// Writes the native level as the player's own write (`writingLevel`).
-    private func writeLevel(_ body: () -> Void) {
-        writingLevel = true
-        defer { writingLevel = false }
-        body()
+    /// A native change the player did not write is waiting to settle: what it means (someone
+    /// else's, or the player's own reported late) is not known yet.
+    var hasUnsettledNativeChange: Bool { externalCheck != nil }
+
+    /// The showings of this player look at it again: a claim they held back while a native change
+    /// settled (`hasUnsettledNativeChange`) is made now.
+    private func notifySettled() {
+        notify { ($0 as? VideoShowing)?.nativeSettled(self) }
     }
 
     // MARK: - Observers
@@ -365,8 +414,9 @@ public final class DigiaVideoPlayer {
         offlineWait?.cancel()
         offlineWait = nil
         itemObservation = nil
-        levelObservations = []
-        rateObservation = nil
+        nativeObservations = []
+        externalCheck?.cancel()
+        externalCheck = nil
         detachItem()
         outputs.removeAll()
         avPlayer.pause()
@@ -445,7 +495,9 @@ public final class DigiaVideoPlayer {
     }
 
     private func resetState() {
-        avPlayer.pause()
+        externalCheck?.cancel()
+        externalCheck = nil
+        writeRate { avPlayer.pause() }
         writeLevel {
             avPlayer.volume = 1
             avPlayer.isMuted = false
@@ -515,7 +567,7 @@ public final class DigiaVideoPlayer {
                     self.writeRate { self.avPlayer.rate = self.speed }
                 } else {
                     self.wantsPlay = false
-                    self.avPlayer.pause()
+                    self.writeRate { self.avPlayer.pause() }
                     self.notify { $0.videoPlayerDidEnd(self) }
                 }
             }
@@ -622,7 +674,7 @@ public final class DigiaVideoPlayer {
     private func applyPlayState() {
         guard !released else { return }
         // A pause holds at once, ready or not; a play waits for the item to be ready.
-        guard wantsPlay else { return avPlayer.pause() }
+        guard wantsPlay else { return writeRate { avPlayer.pause() } }
         guard ready else { return }
         writeRate { avPlayer.rate = speed }
         displayLink?.isPaused = false
@@ -799,4 +851,11 @@ private final class DisplayLinkTarget: NSObject {
         }
         player.displayLinkFired()
     }
+}
+
+/// What the player watches of the native player to tell someone else's writes from its own.
+private struct NativeState: Equatable {
+    var volume: Float
+    var muted: Bool
+    var playing: Bool
 }

@@ -669,6 +669,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         syncSound(userAction: true)
     }
 
+    /// The player's native change settled (`DigiaVideoPlayer.hasUnsettledNativeChange`): the claim
+    /// held back for it is made now.
+    func nativeSettled(_ player: DigiaVideoPlayer) {
+        guard player === self.player else { return }
+        syncSound()
+    }
+
     /// A play started past the engine (AVKit's play button setting the rate straight) is the
     /// user's, as a tap on the view's own controls is (rule 10): an audible video takes the sound
     /// as the user's. Not on a story page, whose surface drives its play state, nor while the app is
@@ -701,6 +708,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         }
         // An owner asked again by the user keeps the sound, now as the user's choice.
         guard !ownsSound || userAction else { return }
+        // A native change still settling may be the user's (AVKit's play or unmute, which comes
+        // as the user's) or the player's own reported late: no claim until it settles
+        // (`nativeSettled`), so the user's is never refused and muted first.
+        if !userAction, player?.hasUnsettledNativeChange == true { return }
         let reason: SoundOwner.Reason =
             userAction || userPlayed || held == .user || spec?.priority == .viewerPage ? .user : .authored
         if pool.sound.claim(soundClaim, reason: reason) {
