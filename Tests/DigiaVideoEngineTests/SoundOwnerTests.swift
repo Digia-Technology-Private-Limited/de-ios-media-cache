@@ -534,6 +534,67 @@ extension EngineTests {
             page.close(); card.close()
         }
 
+        /// `a` unmuted by the user (owns as the user's) and `b` unmuted but paused by the user: the
+        /// UP-01 setup.
+        private func userOwnsWhileUnmutedPaused(_ pool: VideoPlayerPool) async throws
+            -> (a: VideoShowing, b: VideoShowing, bPlayer: DigiaVideoPlayer)
+        {
+            let a = showing(pool), b = showing(pool)
+            b.show(audible("b"))
+            #expect(await waitUntilEngine { b.ownsSound })
+            b.userPause()
+            let bPlayer = try #require(b.player)
+            #expect(await waitUntilEngine { bPlayer.avPlayer.timeControlStatus == .paused && !b.ownsSound })
+            a.show(VideoShowingSpec(url: movie, key: "a", muted: true, volume: 0.01))
+            let aPlayer = try #require(a.player)
+            #expect(await waitUntilEngine { aPlayer.avPlayer.timeControlStatus != .paused })
+            a.show(audible("a"))
+            #expect(a.ownsSound)
+            #expect(pool.sound.heldReason == .user)
+            return (a, b, bPlayer)
+        }
+
+        // UP-01. Fails if: `DigiaVideoPlayer` stops observing `rate` (AVKit's play button never calls
+        // `play()`), or `videoPlayerPlayedByOther` stops calling `userPlay`: B's claim would be
+        // authored, refused by A's user claim, and B muted as it starts.
+        @Test("AVKit's play on a paused unmuted video is the user's: it takes the sound from the user's owner")
+        func avKitPlayIsTheUsers() async throws {
+            let pool = pool()
+            let (a, b, bPlayer) = try await userOwnsWhileUnmutedPaused(pool)
+            var aTold = 0, bTold = 0
+            a.onMutedByOther = { aTold += 1 }
+            b.onMutedByOther = { bTold += 1 }
+
+            // What AVKit's play button does.
+            bPlayer.avPlayer.play()
+
+            #expect(await waitUntilEngine { b.ownsSound })
+            #expect(!a.ownsSound)
+            #expect(a.player?.avPlayer.isMuted == true)
+            #expect(aTold == 1)
+            #expect(bTold == 0)
+            #expect(!bPlayer.avPlayer.isMuted)
+            a.close(); b.close()
+        }
+
+        // Fails if: `applyPlayState` writes the rate outside `writeRate`: the engine's own resume would
+        // be taken for AVKit's play and claim as the user's, taking the sound from the user's owner.
+        @Test("the engine's own resume is no AVKit play: it is authored and refused by the user's owner")
+        func engineResumeIsNotTheUsers() async throws {
+            let pool = pool()
+            let (a, b, bPlayer) = try await userOwnsWhileUnmutedPaused(pool)
+            var bTold = 0
+            b.onMutedByOther = { bTold += 1 }
+
+            b.setPlaying(true)
+
+            #expect(await waitUntilEngine { bTold == 1 })
+            #expect(a.ownsSound)
+            #expect(!b.ownsSound)
+            #expect(bPlayer.avPlayer.isMuted)
+            a.close(); b.close()
+        }
+
         // Fails if: `soundTurnedOn` in `show` stops seeing muted true to false, or is not passed to
         // `syncSound(userAction:)`: the claim would be authored and refused by the page, the card muted again.
         @Test("a spec update that turns the sound on is the user's choice and takes the sound from a story page")

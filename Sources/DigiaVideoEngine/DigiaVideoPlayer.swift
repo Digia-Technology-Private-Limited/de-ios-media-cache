@@ -30,6 +30,9 @@ public protocol DigiaVideoPlayerObserver: AnyObject {
     /// written straight (AVKit's controls), with the level the player has now. Not sent for the
     /// reset that comes with a new item (that one is `didResetTo`).
     func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool)
+    /// `avPlayer` was started from a stop by anyone but the player (AVKit's play button sets its
+    /// rate straight). Never sent for `play()`, a loop restart, a speed change or a stall.
+    func videoPlayerPlayedByOther(_ player: DigiaVideoPlayer)
 }
 
 public extension DigiaVideoPlayerObserver {
@@ -40,6 +43,7 @@ public extension DigiaVideoPlayerObserver {
     func videoPlayer(_ player: DigiaVideoPlayer, didFail failure: VideoFailure, error: Error?) {}
     func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?) {}
     func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {}
+    func videoPlayerPlayedByOther(_ player: DigiaVideoPlayer) {}
 }
 
 /// One engine player: an `AVPlayer` with its commands, reads and events, and two ways to draw
@@ -94,6 +98,11 @@ public final class DigiaVideoPlayer {
     private var levelObservations: [NSKeyValueObservation] = []
     /// The player writes the level itself: its own KVO change is not reported again.
     private var writingLevel = false
+    /// `rate` of the native player, so a play started past `play()` (AVKit's play button) reaches
+    /// the observers (`videoPlayerPlayedByOther`).
+    private var rateObservation: NSKeyValueObservation?
+    /// The player writes the rate itself: its own start is not someone else's.
+    private var writingRate = false
     /// The item the events and the output are attached to.
     private var attachedItem: AVPlayerItem?
     private var looping = false
@@ -141,6 +150,21 @@ public final class DigiaVideoPlayer {
             player.observe(\.isMuted, options: [.new]) { player, _ in levelChanged(player) },
             player.observe(\.volume, options: [.new]) { player, _ in levelChanged(player) },
         ]
+        // Inline on main, so the player's own writes are told apart by `writingRate`.
+        rateObservation = player.observe(\.rate, options: [.old, .new]) { [weak self] player, change in
+            guard change.oldValue == 0, let rate = change.newValue, rate > 0 else { return }
+            onMain { [weak self] in
+                guard let self, player === self.avPlayer, !self.writingRate, !self.released else { return }
+                self.notify { $0.videoPlayerPlayedByOther(self) }
+            }
+        }
+    }
+
+    /// Writes the native rate as the player's own write (`writingRate`).
+    private func writeRate(_ body: () -> Void) {
+        writingRate = true
+        defer { writingRate = false }
+        body()
     }
 
     /// Writes the native level as the player's own write (`writingLevel`).
@@ -263,7 +287,7 @@ public final class DigiaVideoPlayer {
     public func setSpeed(_ speed: Float) {
         guard speed > 0 else { return }
         self.speed = speed
-        if wantsPlay, ready { avPlayer.rate = speed }
+        if wantsPlay, ready { writeRate { avPlayer.rate = speed } }
     }
 
     /// A new layer drawing this player, for `.layer`; see `attach(layer:)`.
@@ -342,6 +366,7 @@ public final class DigiaVideoPlayer {
         offlineWait = nil
         itemObservation = nil
         levelObservations = []
+        rateObservation = nil
         detachItem()
         outputs.removeAll()
         avPlayer.pause()
@@ -487,7 +512,7 @@ public final class DigiaVideoPlayer {
                 guard let self, self.isCurrent(item) else { return }
                 if self.looping {
                     self.avPlayer.seek(to: .zero)
-                    self.avPlayer.rate = self.speed
+                    self.writeRate { self.avPlayer.rate = self.speed }
                 } else {
                     self.wantsPlay = false
                     self.avPlayer.pause()
@@ -561,7 +586,7 @@ public final class DigiaVideoPlayer {
         let ahead = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(now) }
             .map { CMTimeRangeGetEnd($0).seconds - now.seconds } ?? 0
         if ahead >= 1 {
-            avPlayer.playImmediately(atRate: speed)
+            writeRate { avPlayer.playImmediately(atRate: speed) }
             return true
         }
         offlineFailed = true
@@ -599,7 +624,7 @@ public final class DigiaVideoPlayer {
         // A pause holds at once, ready or not; a play waits for the item to be ready.
         guard wantsPlay else { return avPlayer.pause() }
         guard ready else { return }
-        avPlayer.rate = speed
+        writeRate { avPlayer.rate = speed }
         displayLink?.isPaused = false
     }
 

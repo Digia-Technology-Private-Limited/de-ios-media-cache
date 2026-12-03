@@ -83,7 +83,8 @@ public enum VideoShowingState: Equatable {
 ///    item, from where it was. Otherwise, or with nothing to take, the hold goes back and the
 ///    still shows (`waiting`), with no failed box and no `onFailure`.
 /// 3. Wants to play: autoplay or the user (`setPlaying`, or a play or pause from the native
-///    controls of a Stage-2 video, heard on the player's `timeControlStatus`). The end of the video is not a pause.
+///    controls of a Stage-2 video, heard on the player's `timeControlStatus`; a play from them is
+///    `userPlay`, heard as `videoPlayerPlayedByOther`). The end of the video is not a pause.
 /// 4. No player after eviction (the pool's eviction observer: a replacement took it, or a
 ///    re-point, R2-06c), or after decoder busy, or after the OS reclaimed the decoder of a ready
 ///    item: the still shows (`waiting`) and nothing is retried by itself. It borrows again only
@@ -666,6 +667,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {
         guard player === self.player, !pool.sound.isOwnWrite else { return }
         syncSound(userAction: true)
+    }
+
+    /// A play started past the engine (AVKit's play button setting the rate straight) is the
+    /// user's, as a tap on the view's own controls is (rule 10): an audible video takes the sound
+    /// as the user's. Not on a story page, whose surface drives its play state, nor while the app is
+    /// inactive.
+    public func videoPlayerPlayedByOther(_ player: DigiaVideoPlayer) {
+        guard player === self.player, failure == nil, !appPaused, spec?.priority.isStage1 == false else { return }
+        userPlay()
     }
 
     // MARK: - Sound
