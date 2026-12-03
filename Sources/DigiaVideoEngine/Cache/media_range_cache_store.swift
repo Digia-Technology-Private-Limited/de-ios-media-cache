@@ -219,10 +219,12 @@ public actor MediaRangeCacheStore {
     /// (`range_fetch_engine.swift`).
     private static let localReadChunkBytes: Int64 = 64 * 1_024
 
-    /// A running fetch saves its entry's range index after every this many bytes it wrote, so an
-    /// app killed part way through a long download keeps what it downloaded (only the bytes
-    /// since the last save are lost, not the whole fetch).
+    /// A running fetch saves its entry's range index after every this many bytes it wrote, or
+    /// after `persistEverySeconds` with bytes unsaved, so an app killed part way through a
+    /// download keeps what it downloaded (only the bytes since the last save are lost, not the
+    /// whole fetch). The time rule covers a slow download of a short head.
     internal static let persistEveryBytes: Int64 = 2 * 1_024 * 1_024
+    internal static let persistEverySeconds: TimeInterval = 1
 
     public init(folder: URL, maxBytes: Int64 = MediaRangeCacheStore.defaultMaxBytes, client: (any RangeFetchClient)? = nil) {
         self.folder = folder
@@ -548,6 +550,7 @@ public actor MediaRangeCacheStore {
             fetch.cursor = cursor
             var writable = entry.isWritable && entry.maxStoredEnd <= maxBytes
             var unsaved: Int64 = 0
+            var savedAt = ProcessInfo.processInfo.systemUptime
             for try await chunk in result.chunks {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
@@ -558,9 +561,11 @@ public actor MediaRangeCacheStore {
                         do {
                             try entry.write(chunk, at: chunkStart)
                             unsaved += Int64(chunk.count)
-                            if unsaved >= Self.persistEveryBytes {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if unsaved >= Self.persistEveryBytes || now - savedAt >= Self.persistEverySeconds {
                                 entry.persist()
                                 unsaved = 0
+                                savedAt = now
                             }
                         } catch {
                             // Local I/O failure (ENOSPC, purged Caches dir): stop

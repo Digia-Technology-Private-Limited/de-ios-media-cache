@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- A slow download of a short head is saved too: a running fetch also saves its range index each second with bytes unsaved (`MediaRangeCacheStore.persistEverySeconds`), so reopening a video after a kill fetches only what is missing instead of the head again from byte 2.
+
 - A memory warning takes back the players of every story page not on screen: the neighbours the plan keeps ready and the page just left, which keeps its visible-page rank until the new page's first frame. Only holds of the previous page were taken, so the page just left survived and a swipe back resumed the same player. The page on screen (the latest `viewerPage` holder) and anything else held stay.
 
 - A long download no longer loses its bytes when the app is killed part way. The range index was saved only when a fetch ended; a running fetch now saves it after every 2 MiB it writes (`MediaRangeCacheStore.persistEveryBytes`), and the app going to the background saves every entry in use (`MediaRangeCacheStore.persistActive()`, observed for the process-wide stores). Additive.

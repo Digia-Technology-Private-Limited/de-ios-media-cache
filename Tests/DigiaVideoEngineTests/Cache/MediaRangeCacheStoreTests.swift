@@ -320,6 +320,35 @@ struct MediaRangeCacheStoreTests {
         #expect(savedBytes() == Int64(body.count))
     }
 
+    // CA-03, CA-16. Guards the `persistEverySeconds` save in `runFetch`: a slow download of a short
+    // head (less than `persistEveryBytes`) is saved while it runs, so a reopen after a kill fetches
+    // only what is missing instead of the head again from byte 2.
+    @Test("a slow short fetch saves its range index each second while it runs")
+    func slowFetchSavesItsIndexEachSecond() async throws {
+        let fake = FakeRangeFetchClient()
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = videoURL()
+        let body = patternBody(count: 600_000)
+        await fake.setBehavior(url: url, body: body)
+        await fake.setChunking(size: 30_000, delayNanoseconds: 100_000_000)
+        let finished = ChunkTally()
+
+        let read = Task {
+            _ = try await store.read(url: url, offset: 0, length: nil)
+            finished.append(Data([1]))
+        }
+        let savedBytes: () -> Int64 = {
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            guard let data = files.first(where: { $0.pathExtension == "mp4" }) else { return 0 }
+            return RangeIndexPersistence.load(dataURL: data)?.downloadedBytes ?? 0
+        }
+
+        #expect(await waitUntil { savedBytes() > 0 })
+        #expect(finished.chunkCount == 0, "saved before the fetch ended")
+        try await read.value
+    }
+
     @Test("open-ended local-hit read streams identical bytes in bounded chunks")
     func openEndedLocalHitStreamsIdenticalBytes() async throws {
         let fake = FakeRangeFetchClient()
