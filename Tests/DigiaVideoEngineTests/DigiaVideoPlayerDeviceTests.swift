@@ -523,6 +523,28 @@ extension EngineTests {
             video.close()
         }
 
+        // CA-14. Guards `rangesServed`, `runsToEnd` and the no-range join in `fetchRemote`: an origin
+        // that ignores Range but sends its length plays a file whose index (moov) is at its end, so
+        // AVPlayer asks for bytes far ahead of the running download. Those wait for the one download
+        // instead of starting the file again from byte 0.
+        @Test("an origin without Range plays a moov-at-end file, downloaded once")
+        func noRangeOriginDownloadsOnce() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 2)
+            defer { pool.release() }
+            let url = try rig.noRangeResourceURL("moov-end.mp4")
+            let video = VideoShowing(pool: pool, spinnerDelay: 10)
+
+            video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true))
+            let player = try #require(video.player)
+
+            #expect(await waitForPlayback(timeout: 20) { player.positionMs > 1_000 || video.failure != nil })
+            #expect(video.failure == nil)
+            #expect(rig.requests.filter { $0.path == url.path }.count <= 2, "the probe and one whole download")
+            video.close()
+        }
+
         // DEV-18
         // Guards the fall-through to `.network` in `videoFailure(error:errorLogStatus:)`: an origin that closes
         // the connection with no response is a network fault, not an author error (`http`, `decode`).

@@ -114,6 +114,10 @@ private final class SharedFetch {
     var orphanTimer: Task<Void, Never>?
     /// Set when the fetch was cancelled or ended: it takes no new readers.
     var closed = false
+    /// The origin ignores Range and sends the whole body: the fetch downloads the file once, to
+    /// its end, even while nobody reads (AVPlayer reads in bursts), until its item is let go
+    /// (`abandonUnreadFetches`). Each new fetch of such an origin would start again from byte 0.
+    var runsToEnd = false
 
     init(id: UInt64, key: String, start: Int64, windowEnd: Int64?) {
         self.id = id
@@ -445,10 +449,14 @@ public actor MediaRangeCacheStore {
         onData: @escaping @Sendable (Data) -> Void
     ) async throws -> Int64 {
         try Task.checkCancellation()
+        // An origin without Range sends every body from byte 0: a read anywhere ahead of a running
+        // fetch waits for it instead of downloading the file again.
+        let noRange = files[key]?.index.contentInfo.map { !$0.byteRangeAccessSupported } ?? false
         let fetch = fetches.values.first { candidate in
-            candidate.key == key && !candidate.closed && candidate.cursor == offset
+            candidate.key == key && !candidate.closed
+                && (candidate.cursor == offset || (noRange && candidate.cursor <= offset))
                 && (candidate.windowEnd.map { $0 > offset } ?? true)
-        } ?? startFetch(url: url, key: key, offset: offset, length: length)
+        } ?? startFetch(url: url, key: key, offset: offset, length: noRange ? nil : length)
         let reader = FetchReader(id: nextID(), next: offset, end: length.map { offset + $0 }, onResponse: onResponse, onData: onData)
         let fetchID = fetch.id
         let readerID = reader.id
@@ -494,7 +502,7 @@ public actor MediaRangeCacheStore {
     /// Called whenever a reader leaves a fetch, by cancelling or by completing its window:
     /// with none left, the fetch is cancelled after the grace unless a reader joins first.
     private func armOrphanTimerIfIdle(_ fetch: SharedFetch) {
-        guard fetch.readers.isEmpty, !fetch.closed else { return }
+        guard fetch.readers.isEmpty, !fetch.closed, !fetch.runsToEnd else { return }
         let fetchID = fetch.id
         fetch.orphanTimer?.cancel()
         fetch.orphanTimer = Task {
@@ -548,6 +556,11 @@ public actor MediaRangeCacheStore {
 
             var cursor = result.rangeSupported ? offset : 0
             fetch.cursor = cursor
+            if !result.rangeSupported, fetch.windowEnd == nil {
+                fetch.runsToEnd = true
+                fetch.orphanTimer?.cancel()
+                fetch.orphanTimer = nil
+            }
             var writable = entry.isWritable && entry.maxStoredEnd <= maxBytes
             var unsaved: Int64 = 0
             var savedAt = ProcessInfo.processInfo.systemUptime
@@ -583,7 +596,7 @@ public actor MediaRangeCacheStore {
                 if let windowEnd = fetch.windowEnd, cursor >= windowEnd {
                     break
                 }
-                if fetch.readers.isEmpty, entry.index.contiguousEnd(from: cursor) > cursor {
+                if fetch.readers.isEmpty, !fetch.runsToEnd, entry.index.contiguousEnd(from: cursor) > cursor {
                     break
                 }
             }
@@ -635,6 +648,16 @@ public actor MediaRangeCacheStore {
             } else {
                 reader.resume(with: .success(reader.emitted))
             }
+        }
+    }
+
+    /// Ends the fetches of `url` nobody reads: a whole-file download of an origin without Range
+    /// (`runsToEnd`) whose item was let go. A fetch with a reader goes on.
+    internal func abandonUnreadFetches(url: URL) {
+        let key = mediaCacheKey(for: url)
+        for fetch in fetches.values where fetch.key == key && fetch.readers.isEmpty && !fetch.closed {
+            fetch.closed = true
+            fetch.task?.cancel()
         }
     }
 

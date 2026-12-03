@@ -48,12 +48,16 @@ public enum StoryDownloadPlan {
         currentIndex: Int,
         firstFrameShown: Bool,
         slowNetwork: Bool,
-        rangeSupported: Bool = true
+        rangeSupported: Bool = true,
+        meteredNetwork: Bool = false
     ) -> [Action] {
         guard !stories.isEmpty, stories.indices.contains(currentIndex) else { return [] }
         var actions: [Action] = []
         actions.append(playerOrWholeFile(stories: stories, index: currentIndex, priority: .viewerPage))
         if !firstFrameShown { return actions }
+        // An origin without Range sends whole files: on a slow or metered network no page but the
+        // one on screen is downloaded, neither by a prepared player nor by a warm.
+        if !rangeSupported, slowNetwork || meteredNetwork { return actions }
         if slowNetwork {
             if let byte = byteOrWholeFile(
                 stories: stories, index: currentIndex + 1,
@@ -136,6 +140,9 @@ public let slowDownstreamKbps: Double = 1_500
 /// deterministic, while production reads the live path.
 public protocol SlowNetworkSource: Sendable {
     var isSlow: Bool { get }
+    /// The network is metered (mobile data, a hotspot): not slow, but whole files of pages the
+    /// user is not on are not downloaded from an origin without Range.
+    var isMetered: Bool { get }
 
     /// A first-bytes warm moved `bytes` in `elapsed` seconds. Sources that measure fold it
     /// into their verdict; the default ignores it.
@@ -144,6 +151,7 @@ public protocol SlowNetworkSource: Sendable {
 
 extension SlowNetworkSource {
     public func noteWarm(bytes: Int, elapsed: TimeInterval) {}
+    public var isMetered: Bool { false }
 }
 
 /// The one slow rule: slow = Low Data Mode is on (`isConstrained`: the user asked this
@@ -228,6 +236,8 @@ public final class PathSlowNetworkSource: SlowNetworkSource, @unchecked Sendable
     public func noteWarm(bytes: Int, elapsed: TimeInterval) {
         throughput.note(bytes: bytes, elapsed: elapsed)
     }
+
+    public var isMetered: Bool { lock.withLock { expensive } }
 
     deinit { monitor.cancel() }
 }

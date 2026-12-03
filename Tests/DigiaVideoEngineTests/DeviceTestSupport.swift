@@ -29,6 +29,9 @@ final class LocalOrigin: @unchecked Sendable {
         /// A 200 with the whole body and no Content-Length, whatever the `Range`: the body ends
         /// when the connection closes, as a chunked origin that ignores ranges serves it.
         case unsized(Data, contentType: String)
+        /// A 200 with the whole body and its Content-Length, whatever the `Range`: an origin
+        /// without range support. Sent in 16 KiB pieces 50 ms apart, so a download takes a while.
+        case noRange(Data, contentType: String)
     }
 
     private let listener: NWListener
@@ -146,7 +149,7 @@ final class LocalOrigin: @unchecked Sendable {
             }
         case let .status(code)?:
             status = code
-        case let .unsized(data, contentType)?:
+        case let .unsized(data, contentType)?, let .noRange(data, contentType)?:
             status = 200
             body = data
             headers["Content-Type"] = contentType
@@ -160,10 +163,24 @@ final class LocalOrigin: @unchecked Sendable {
         for (name, value) in headers { text += "\(name): \(value)\r\n" }
         text += "\r\n"
         var out = Data(text.utf8)
+        if case .noRange? = reply, !isHead {
+            sendSlowly(out + body, on: connection)
+            return
+        }
         if !isHead { out.append(body) }
         connection.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
             if let error { self?.log("send failed for \(lines.first ?? ""): \(error)") }
             connection.cancel()
+        })
+    }
+
+    /// Sends `data` in 16 KiB pieces, 50 ms apart, then closes.
+    private func sendSlowly(_ data: Data, on connection: NWConnection) {
+        let piece = data.prefix(16 * 1_024)
+        let rest = data.dropFirst(piece.count)
+        connection.send(content: piece, completion: .contentProcessed { [weak self] error in
+            guard error == nil, !rest.isEmpty, let self else { return connection.cancel() }
+            self.queue.asyncAfter(deadline: .now() + 0.05) { self.sendSlowly(Data(rest), on: connection) }
         })
     }
 
@@ -226,6 +243,14 @@ final class DeviceRig {
     func unsizedMovieURL() -> URL {
         let path = "\(origin.folder())/movie.mp4"
         origin.set(.unsized(movie, contentType: "video/mp4"), for: path)
+        return origin.url(path)
+    }
+
+    /// A file of `Resources/media` from an origin that ignores Range (`LocalOrigin.Reply.noRange`).
+    func noRangeResourceURL(_ name: String) throws -> URL {
+        let file = try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "media"))
+        let path = "\(origin.folder())/\(name)"
+        origin.set(.noRange(try Data(contentsOf: file), contentType: "video/mp4"), for: path)
         return origin.url(path)
     }
 

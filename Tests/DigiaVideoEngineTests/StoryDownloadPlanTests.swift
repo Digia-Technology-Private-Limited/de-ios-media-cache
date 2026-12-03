@@ -81,8 +81,10 @@ extension EngineTests {
 
         // Fails if no-Range byte actions stay FirstBytes: without Range only n±1
         // warm, as whole files, and the n±2 byte actions are dropped — the
-        // `!rangeSupported` branch.
-        @Test("no-range server warms whole files only for neighbours")
+        // `!rangeSupported` branch. CA-14, NW-09: on a slow or metered network
+        // nothing but the page on screen is downloaded from such an origin, not
+        // even the next page's whole file — the `slowNetwork || meteredNetwork` return.
+        @Test("no-range server warms whole files only for neighbours, and none on a slow or metered network")
         func noRangeServerWarmsWholeFilesOnlyForNeighbours() {
             let stories = [video, video, video, video, video]
 
@@ -97,7 +99,15 @@ extension EngineTests {
             #expect(StoryDownloadPlan.plan(
                 stories: stories, currentIndex: 2, firstFrameShown: true,
                 slowNetwork: true, rangeSupported: false
-            ) == [player(2, .viewerPage), wholeFile(3)])
+            ) == [player(2, .viewerPage)])
+            #expect(StoryDownloadPlan.plan(
+                stories: stories, currentIndex: 2, firstFrameShown: true,
+                slowNetwork: false, rangeSupported: false, meteredNetwork: true
+            ) == [player(2, .viewerPage)])
+            #expect(StoryDownloadPlan.plan(
+                stories: stories, currentIndex: 2, firstFrameShown: true,
+                slowNetwork: false, rangeSupported: true, meteredNetwork: true
+            ).count == 5, "metered alone changes nothing for an origin with Range")
         }
 
         // Fails if an empty list or a bad index throws: the

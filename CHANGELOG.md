@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- An origin without Range that sends its length plays. Such an origin sends every body from byte 0, so each new request downloaded the file again, and a far request (an index at the end of the file, a seek) waited behind a fresh download and failed on a large file. A read ahead of a running download of that origin now waits for it, the download runs once to its end even while AVPlayer is not reading (`runsToEnd`), and it stops when its item is let go. `StoryDownloadPlan.plan(meteredNetwork:)` and `SlowNetworkSource.isMetered` (default false; `PathSlowNetworkSource` reports an expensive path) are added: on a slow or metered network nothing but the page on screen is downloaded from such an origin, neither a neighbour's player nor its whole file. Additive; the slow branch no longer warms the next page's whole file from an origin without Range.
+
 - A slow download of a short head is saved too: a running fetch also saves its range index each second with bytes unsaved (`MediaRangeCacheStore.persistEverySeconds`), so reopening a video after a kill fetches only what is missing instead of the head again from byte 2.
 
 - A memory warning takes back the players of every story page not on screen: the neighbours the plan keeps ready and the page just left, which keeps its visible-page rank until the new page's first frame. Only holds of the previous page were taken, so the page just left survived and a swipe back resumed the same player. The page on screen (the latest `viewerPage` holder) and anything else held stay.

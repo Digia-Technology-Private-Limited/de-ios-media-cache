@@ -106,8 +106,16 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     public func cancelLoading(for item: AVPlayerItem) {
         guard let asset = item.asset as? AVURLAsset else { return }
         let owner = ObjectIdentifier(asset.resourceLoader)
+        let store = store
         delegateQueue.async { [weak self] in
-            self?.loaders.values.forEach { $0.cancel(owner: owner) }
+            self?.loaders.values.forEach { loader in
+                loader.cancel(owner: owner)
+                // A whole-file download nobody reads any more stops with its item.
+                if loader.isIdle {
+                    let url = loader.url
+                    Task { await store.abandonUnreadFetches(url: url) }
+                }
+            }
         }
     }
 

@@ -81,20 +81,10 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
             throw URLError(.fileDoesNotExist)
         }
         let total = behavior.totalLength ?? Int64(behavior.body.count)
-        if !behavior.rangeSupported {
-            let body = behavior.body
-            return RangeFetchResponse(
-                contentType: behavior.contentType,
-                totalLength: total,
-                rangeSupported: false,
-                chunks: AsyncThrowingStream { continuation in
-                    continuation.yield(body)
-                    continuation.finish()
-                }
-            )
-        }
         let slice: Data
-        if let range {
+        if !behavior.rangeSupported {
+            slice = behavior.body
+        } else if let range {
             let lower = min(Int(range.lowerBound), behavior.body.count)
             let upper = range.upperBound == Int64.max ? behavior.body.count : min(Int(range.upperBound), behavior.body.count)
             slice = lower < upper ? behavior.body.subdata(in: lower ..< upper) : Data()
@@ -106,7 +96,7 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
         return RangeFetchResponse(
             contentType: behavior.contentType,
             totalLength: total,
-            rangeSupported: true,
+            rangeSupported: behavior.rangeSupported,
             chunks: AsyncThrowingStream { continuation in
                 guard size > 0 else {
                     if !slice.isEmpty {
@@ -175,8 +165,8 @@ private final class ChunkTally: @unchecked Sendable {
     }
 }
 
-private func waitUntil(_ condition: @escaping () async -> Bool) async -> Bool {
-    let deadline = Date().addingTimeInterval(5)
+private func waitUntil(timeout: TimeInterval = 5, _ condition: @escaping () async -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
     while await !condition() {
         if Date() > deadline {
             return false
@@ -347,6 +337,33 @@ struct MediaRangeCacheStoreTests {
         #expect(await waitUntil { savedBytes() > 0 })
         #expect(finished.chunkCount == 0, "saved before the fetch ended")
         try await read.value
+    }
+
+    // CA-14. Guards `runsToEnd` in `runFetch`: an origin without Range sends every body from byte
+    // 0, so a download cancelled when AVPlayer stops reading for a while (2 s orphan grace) would
+    // start the whole file again at its next read. The download runs once to its end instead.
+    @Test("a download from an origin without Range runs to its end after its reader is done")
+    func noRangeDownloadRunsToItsEnd() async throws {
+        let fake = FakeRangeFetchClient()
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = videoURL()
+        let body = patternBody(count: 600_000)
+        await fake.setBehavior(url: url, body: body, rangeSupported: false)
+        await fake.setChunking(size: 20_000, delayNanoseconds: 100_000_000)
+        _ = try await store.read(url: url, offset: 0, length: 2)
+
+        _ = try await store.read(url: url, offset: 100_000, length: 1_000)
+        let calls = await fake.callCount()
+
+        let savedBytes: () -> Int64 = {
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            guard let data = files.first(where: { $0.pathExtension == "mp4" }) else { return 0 }
+            return RangeIndexPersistence.load(dataURL: data)?.downloadedBytes ?? 0
+        }
+        #expect(await waitUntil(timeout: 8) { savedBytes() == Int64(body.count) }, "downloaded to its end")
+        #expect(try await store.read(url: url, offset: 590_000, length: 10_000) == body.subdata(in: 590_000 ..< 600_000))
+        #expect(await fake.callCount() == calls, "read from the one download, not fetched again")
     }
 
     @Test("open-ended local-hit read streams identical bytes in bounded chunks")
