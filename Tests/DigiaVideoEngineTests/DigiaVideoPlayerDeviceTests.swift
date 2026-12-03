@@ -428,6 +428,25 @@ extension EngineTests {
             }
         }
 
+        // FM-12. Guards the generic-type fallback in `mediaCacheUTI(forMimeType:url:)`: an MP4 served
+        // as `application/octet-stream` from a URL without a video extension (a signed CDN URL)
+        // plays. As `public.data` AVFoundation refused to open it.
+        @Test("an MP4 served as octet-stream from a .bin URL plays")
+        func octetStreamWithoutExtensionPlays() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let player = player(.pixelBuffers)
+            defer { player.release() }
+            let log = EventLog(player)
+
+            player.replace(item: rig.item(rig.movieURL("clip.bin", contentType: "application/octet-stream")))
+            player.play()
+
+            #expect(await waitForPlayback { !log.firstFrames.isEmpty || !log.failures.isEmpty })
+            #expect(log.failures.isEmpty)
+            #expect(log.firstFrames == [.firstFrame(width: 320, height: 240, rotation: 0)])
+        }
+
         // DEV-18
         // Guards the fall-through to `.network` in `videoFailure(error:errorLogStatus:)`: an origin that closes
         // the connection with no response is a network fault, not an author error (`http`, `decode`).

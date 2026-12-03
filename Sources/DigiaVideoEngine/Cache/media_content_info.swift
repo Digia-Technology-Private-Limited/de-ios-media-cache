@@ -50,13 +50,18 @@ public struct MediaContentInfo: Codable, Sendable, Equatable {
 }
 
 /// Maps an HTTP MIME type to the UTI string AVFoundation expects in
-/// `contentInformationRequest.contentType`. Unknown or missing types degrade to
-/// generic data rather than failing the load.
-internal func mediaCacheUTI(forMimeType mimeType: String?) -> String {
-    guard let mimeType, let type = UTType(mimeType: mimeType) else {
-        return UTType.data.identifier
+/// `contentInformationRequest.contentType`. A generic type (none, `application/octet-stream`,
+/// `text/plain`, anything that is not audio or video) says nothing about the bytes: the URL's
+/// extension decides when it names audio or video, else MPEG-4. AVFoundation will not open
+/// `public.data`, so a signed CDN URL without `.mp4` served as octet-stream used to fail.
+internal func mediaCacheUTI(forMimeType mimeType: String?, url: URL) -> String {
+    if let mimeType, let type = UTType(mimeType: mimeType), type.conforms(to: .audiovisualContent) {
+        return type.identifier
     }
-    return type.identifier
+    if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .audiovisualContent) {
+        return type.identifier
+    }
+    return UTType.mpeg4Movie.identifier
 }
 
 /// Gate for what the cache will store. Video and audio are the point of the

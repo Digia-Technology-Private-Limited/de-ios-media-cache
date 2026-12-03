@@ -23,6 +23,7 @@
 
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// Stable cache identity for a URL: the hex SHA-256 of its absolute string.
 internal func mediaCacheKey(for url: URL) -> String {
@@ -222,11 +223,19 @@ public actor MediaRangeCacheStore {
     public func contentInfo(for url: URL) -> MediaContentInfo? {
         let key = mediaCacheKey(for: url)
         if let entry = files[key] {
-            return entry.index.contentInfo
+            return Self.playable(entry.index.contentInfo, url: url)
         }
         let dataURL = folder.appendingPathComponent(Self.fileName(for: url, key: key))
         guard FileManager.default.fileExists(atPath: dataURL.path) else { return nil }
-        return RangeIndexPersistence.load(dataURL: dataURL)?.contentInfo
+        return Self.playable(RangeIndexPersistence.load(dataURL: dataURL)?.contentInfo, url: url)
+    }
+
+    /// An entry stored before generic MIME types were mapped (`mediaCacheUTI`) says `public.data`,
+    /// which AVFoundation will not open: it is answered as the mapping would answer it now.
+    private static func playable(_ info: MediaContentInfo?, url: URL) -> MediaContentInfo? {
+        guard var info, info.contentType == UTType.data.identifier else { return info }
+        info.contentType = mediaCacheUTI(forMimeType: nil, url: url)
+        return info
     }
 
     /// Reads `length` bytes from `offset` (nil = to end of resource).
@@ -261,7 +270,7 @@ public actor MediaRangeCacheStore {
         touch(entry)
 
         let start = max(0, offset)
-        if let info = entry.index.contentInfo {
+        if let info = Self.playable(entry.index.contentInfo, url: url) {
             onResponse(info)
         }
         // An open-ended read that joins an in-flight bounded fetch keeps that
@@ -508,15 +517,15 @@ public actor MediaRangeCacheStore {
             if let total = result.totalLength, total >= 0 {
                 entry.resetIfTotalLengthChanged(to: total)
                 let received = MediaContentInfo(
-                    contentType: mediaCacheUTI(forMimeType: result.contentType),
+                    contentType: mediaCacheUTI(forMimeType: result.contentType, url: url),
                     contentLength: total,
                     byteRangeAccessSupported: result.rangeSupported
                 )
                 entry.updateContentInfo(received)
-                info = entry.index.contentInfo ?? received
+                info = Self.playable(entry.index.contentInfo, url: url) ?? received
             } else if entry.index.contentInfo == nil {
                 let created = MediaContentInfo(
-                    contentType: mediaCacheUTI(forMimeType: result.contentType),
+                    contentType: mediaCacheUTI(forMimeType: result.contentType, url: url),
                     byteRangeAccessSupported: result.rangeSupported
                 )
                 entry.updateContentInfo(created)

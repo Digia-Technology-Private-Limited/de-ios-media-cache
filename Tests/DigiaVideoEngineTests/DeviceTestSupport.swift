@@ -209,9 +209,9 @@ final class DeviceRig {
     }
 
     /// The Test Kit movie (320x240, 12.6 s) at a fresh URL.
-    func movieURL(_ name: String = "movie.mp4") -> URL {
+    func movieURL(_ name: String = "movie.mp4", contentType: String = "video/mp4") -> URL {
         let path = "\(origin.folder())/\(name)"
-        origin.set(.body(movie, contentType: "video/mp4"), for: path)
+        origin.set(.body(movie, contentType: contentType), for: path)
         return origin.url(path)
     }
 

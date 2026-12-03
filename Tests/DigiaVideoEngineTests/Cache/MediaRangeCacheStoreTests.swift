@@ -649,8 +649,11 @@ struct MediaRangeCacheStoreTests {
 
     @Test("MIME type maps to the AVFoundation UTI")
     func mimeTypeMapsToUTI() {
-        #expect(mediaCacheUTI(forMimeType: "video/mp4") == "public.mpeg-4")
-        #expect(mediaCacheUTI(forMimeType: nil) == "public.data")
+        let bin = URL(string: "https://cdn.example.com/clip.bin")!
+        #expect(mediaCacheUTI(forMimeType: "video/mp4", url: bin) == "public.mpeg-4")
+        #expect(mediaCacheUTI(forMimeType: "application/octet-stream", url: bin) == "public.mpeg-4")
+        let mov = URL(string: "https://cdn.example.com/clip.mov?sig=1")!
+        #expect(mediaCacheUTI(forMimeType: "application/octet-stream", url: mov) == "com.apple.quicktime-movie")
     }
 
     // Guards the signing filter in `mediaCacheIdentity(for:)`.
