@@ -229,6 +229,14 @@ final class DeviceRig {
         return origin.url(path)
     }
 
+    /// A file of `Resources/media` at a fresh URL.
+    func resourceURL(_ name: String, contentType: String = "video/mp4") throws -> URL {
+        let file = try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "media"))
+        let path = "\(origin.folder())/\(name)"
+        origin.set(.body(try Data(contentsOf: file), contentType: contentType), for: path)
+        return origin.url(path)
+    }
+
     /// Warms the first `bytes` of `url` into the rig's store.
     @discardableResult
     func warm(_ url: URL, bytes: Int) async -> Int {

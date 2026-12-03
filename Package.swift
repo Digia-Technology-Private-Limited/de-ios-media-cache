@@ -13,7 +13,7 @@ let package = Package(
             name: "DigiaVideoEngineTests",
             dependencies: ["DigiaVideoEngine"],
             path: "Tests/DigiaVideoEngineTests",
-            resources: [.copy("Resources/hls")]
+            resources: [.copy("Resources/hls"), .copy("Resources/media")]
         ),
     ]
 )

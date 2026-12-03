@@ -95,9 +95,12 @@ public enum VideoShowingState: Equatable {
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
-/// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still. A new item on
-///    the held player (an origin with no size, played from the network) shows the still until its
-///    own first frame.
+/// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still, and never for
+///    an item with no video track (an audio-only file: the still stays, its sound plays). An item
+///    with a video track that plays `firstFrameTimeout` seconds with no first frame (a track no
+///    decoder can read, which AVFoundation does not fail) fails as `.decode`. A new item on the
+///    held player (an origin with no size, played from the network) shows the still until its own
+///    first frame.
 /// 10. One Digia video makes sound at a time (`VideoPlayerPool.sound`). A showing whose player is
 ///    audible (not muted, volume above 0) and playing claims the sound. The video that loses it to
 ///    another, or is refused it, has its player muted and gets `onMutedByOther`. A story page and
@@ -138,12 +141,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public var onMutedByOther: (() -> Void)?
 
     public static let defaultSpinnerDelay: TimeInterval = 0.4
+    /// Seconds an item with a video track may play with no first frame before it fails (rule 9).
+    public static let defaultFirstFrameTimeout: TimeInterval = 3
     /// How long an owner may wait for data before it gives the sound back (rule 10).
     public static let defaultStallReleaseDelay: TimeInterval = 3
 
     private let pool: VideoPlayerPool
     private let spinnerDelay: TimeInterval
     private let stallReleaseDelay: TimeInterval
+    private let firstFrameTimeout: TimeInterval
     private var spec: VideoShowingSpec?
     private var request: (key: String, url: URL, own: Bool)?
     private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)?
@@ -165,6 +171,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private var tracksObserver: NSKeyValueObservation?
     private var rateObserver: NSKeyValueObservation?
     private var spinnerTask: Task<Void, Never>?
+    /// Counts the current item's playback until its first frame (rule 9).
+    private var firstFrameWatch: Task<Void, Never>?
+    /// The player sent the current item's first frame (`videoPlayer(_:firstFrameWidth:...)`): a
+    /// view that draws without telling the showing (`frameShown`) still counts for rule 9.
+    private var playerSentFirstFrame = false
+    /// The current item has no video track: nothing to wait for, so no spinner (rule 9).
+    private var noVideoTrack = false
     /// A start seek waits for the item to be ready, or is on its way: the player starts once it
     /// lands, so it never plays on from where the pool left it, nor from 0.
     private var seekPending = false
@@ -193,11 +206,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     public init(
         pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay,
-        stallReleaseDelay: TimeInterval = VideoShowing.defaultStallReleaseDelay
+        stallReleaseDelay: TimeInterval = VideoShowing.defaultStallReleaseDelay,
+        firstFrameTimeout: TimeInterval = VideoShowing.defaultFirstFrameTimeout
     ) {
         self.pool = pool
         self.spinnerDelay = spinnerDelay
         self.stallReleaseDelay = stallReleaseDelay
+        self.firstFrameTimeout = firstFrameTimeout
     }
 
     /// Mount and update in one: a new URL or key closes the old showing and opens the new one;
@@ -361,7 +376,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             let delay = spinnerDelay
             spinnerTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard let self, !Task.isCancelled, !self.firstFrameShown, self.failure == nil else { return }
+                guard let self, !Task.isCancelled, !self.firstFrameShown, self.failure == nil, !self.noVideoTrack
+                else { return }
                 self.showSpinner = true
             }
         }
@@ -416,6 +432,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func watch(_ item: AVPlayerItem) {
         itemWasReady = false
+        playerSentFirstFrame = false
+        noVideoTrack = false
+        firstFrameWatch?.cancel()
+        firstFrameWatch = nil
         statusObserver?.invalidate()
         tracksObserver?.invalidate()
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
@@ -424,6 +444,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 guard let self, self.player?.avPlayer.currentItem === item else { return }
                 self.itemWasReady = true
                 self.seekToStartIfReady()
+                self.tracksKnown(of: item)
+                self.watchFirstFrame(of: item)
             }
         }
         // A video that has sound can take it once its tracks are known. A stream may list them only after
@@ -432,6 +454,40 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             Task { @MainActor in
                 guard let self, self.player?.avPlayer.currentItem === item else { return }
                 self.syncSound()
+                self.tracksKnown(of: item)
+            }
+        }
+    }
+
+    /// An item whose tracks are known and hold no video shows its still, with no spinner (rule 9).
+    private func tracksKnown(of item: AVPlayerItem) {
+        guard !noVideoTrack, !item.tracks.isEmpty, !item.tracks.contains(where: { $0.assetTrack?.mediaType == .video })
+        else { return }
+        noVideoTrack = true
+        spinnerTask?.cancel()
+        showSpinner = false
+    }
+
+    /// Counts how far the ready item plays with no first frame; at `firstFrameTimeout` seconds an
+    /// item with a video track fails as `.decode` (rule 9). Only playback counts: a stall, a pause
+    /// or a loop back adds nothing, so a slow network or a paused video never fails here.
+    private func watchFirstFrame(of item: AVPlayerItem) {
+        firstFrameWatch?.cancel()
+        let limit = firstFrameTimeout
+        firstFrameWatch = Task { @MainActor [weak self] in
+            var played: Double = 0
+            var last = item.currentTime().seconds
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self, self.player?.avPlayer.currentItem === item, self.failure == nil,
+                      !self.firstFrameShown, !self.playerSentFirstFrame, !self.noVideoTrack else { return }
+                let now = item.currentTime().seconds
+                if now.isFinite, last.isFinite, now > last { played += min(now - last, 1) }
+                last = now
+                guard played >= limit else { continue }
+                guard item.tracks.contains(where: { $0.isEnabled && $0.assetTrack?.mediaType == .video }) else { return }
+                self.fail(.player(.decode))
+                return
             }
         }
     }
@@ -462,6 +518,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         rateObserver = nil
         spinnerTask?.cancel()
         spinnerTask = nil
+        firstFrameWatch?.cancel()
+        firstFrameWatch = nil
         statusObserver?.invalidate()
         statusObserver = nil
         tracksObserver?.invalidate()
@@ -547,6 +605,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             return
         }
         fail(.player(failure))
+    }
+
+    public func videoPlayer(_ player: DigiaVideoPlayer, firstFrameWidth width: Double, height: Double, rotation: Int, durationMs: Int64?) {
+        guard player === self.player else { return }
+        playerSentFirstFrame = true
     }
 
     /// The held player was given a new item (an origin with no size now played from the network,

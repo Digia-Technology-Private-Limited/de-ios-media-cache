@@ -447,6 +447,53 @@ extension EngineTests {
             #expect(log.firstFrames == [.firstFrame(width: 320, height: 240, rotation: 0)])
         }
 
+        // FM-10. Guards `watchFirstFrame` in `VideoShowing`: a video track no decoder reads (H.264
+        // High 4:4:4) is ready and its clock runs, yet no frame ever comes and AVFoundation reports
+        // nothing. It fails as decode once it played the timeout; a movie that draws never does.
+        @Test("a video track that plays with no first frame fails as decode; one that draws does not")
+        func noFirstFrameFailsAsDecode() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 3)
+            defer { pool.release() }
+            let broken = VideoShowing(pool: pool, spinnerDelay: 10, firstFrameTimeout: 1)
+            let good = VideoShowing(pool: pool, spinnerDelay: 10, firstFrameTimeout: 1)
+            var failures: [VideoShowingFailure] = []
+            broken.onFailure = { failures.append($0) }
+
+            broken.show(VideoShowingSpec(url: try rig.resourceURL("yuv444.mp4").absoluteString, key: "broken"))
+            good.show(VideoShowingSpec(url: rig.movieURL().absoluteString, key: "good"))
+
+            #expect(await waitForPlayback { !failures.isEmpty })
+            #expect(failures == [.player(.decode)])
+            #expect(broken.player == nil, "a failed showing gives its player back")
+            let player = try #require(good.player)
+            #expect(await waitForPlayback { player.positionMs > 2_000 })
+            #expect(good.failure == nil)
+            broken.close(); good.close()
+        }
+
+        // FM-11. Guards `tracksKnown` in `VideoShowing`: an item with no video track never draws a
+        // frame, so a bare showing spun forever while its sound played. It keeps its still, with no
+        // spinner, and does not fail.
+        @Test("an audio-only file shows no spinner and does not fail")
+        func audioOnlyShowsNoSpinner() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 2)
+            defer { pool.release() }
+            let video = VideoShowing(pool: pool, spinnerDelay: 0.05, firstFrameTimeout: 1)
+
+            video.show(VideoShowingSpec(url: try rig.resourceURL("audio-only.mp4").absoluteString, key: "a"))
+
+            let player = try #require(video.player)
+            #expect(await waitForPlayback { player.positionMs > 2_000 })
+            #expect(!video.showSpinner)
+            #expect(video.failure == nil)
+            #expect(video.state == .playing(player))
+            video.close()
+        }
+
         // CA-13. Guards `playDirectIfSizeUnknown` and the no-size guard in `runFetch`: an origin
         // that streams with no Content-Length and ignores Range is not cached; the same player
         // opens the origin directly, and the next item for that URL skips the cache. AVPlayer
