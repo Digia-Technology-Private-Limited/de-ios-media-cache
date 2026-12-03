@@ -226,6 +226,8 @@ public actor MediaRangeCacheStore {
     private let maxBytes: Int64
     private let client: any RangeFetchClient
     private var files: [String: CachedMediaFile] = [:]
+    /// The URL of each entry this process opened, for `debugEntries`; the index does not keep it.
+    private var debugURLs: [String: URL] = [:]
     private var fetches: [UInt64: SharedFetch] = [:]
     /// Source of fetch and reader ids. Never reused, unlike an `ObjectIdentifier`, so a queued
     /// `leave` can't reach a newer fetch or reader allocated at a freed one's address.
@@ -306,6 +308,7 @@ public actor MediaRangeCacheStore {
         retain(key)
         defer { release(key) }
         touch(entry)
+        VideoEngineDebug.log("cache read \(VideoEngineDebug.describe(url)) from=\(offset) length=\(length.map(String.init) ?? "end") stored=\(entry.index.downloadedBytes)")
 
         let start = max(0, offset)
         if let info = Self.playable(entry.index.contentInfo, url: url) {
@@ -425,6 +428,7 @@ public actor MediaRangeCacheStore {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let entry = CachedMediaFile(dataURL: folder.appendingPathComponent(Self.fileName(for: url, key: key)))
         files[key] = entry
+        debugURLs[key] = url
         return entry
     }
 
@@ -554,13 +558,16 @@ public actor MediaRangeCacheStore {
         let offset = fetch.start
         do {
             let headerRange: Range<Int64>? = fetch.windowEnd.map { offset ..< $0 } ?? offset ..< Int64.max
+            VideoEngineDebug.log("cache fetch \(VideoEngineDebug.describe(url)) from=\(offset)\(fetch.windowEnd.map { " to=\($0)" } ?? "")")
             let result = try await client.fetch(url: url, range: headerRange)
             MediaResourceLoader.setUnreachable(url, false)
+            VideoEngineDebug.log("cache response \(VideoEngineDebug.describe(url)) range=\(result.rangeSupported) total=\(result.totalLength.map(String.init) ?? "unknown") type=\(result.contentType ?? "none")")
             // No Content-Length and no Content-Range total: such a video is never cached. The URL
             // is remembered for the session; its player item plays the origin directly
             // (`DigiaVideoPlayer` swaps a failed cache item for one, `playerItem(for:)` builds one).
             guard let total = result.totalLength, total >= 0 else {
                 MediaResourceLoader.markSizeUnknown(url)
+                VideoEngineDebug.log("cache: \(VideoEngineDebug.describe(url)) has no size, played from the network uncached")
                 throw URLError(.resourceUnavailable)
             }
             entry.resetIfTotalLengthChanged(to: total)
@@ -622,10 +629,14 @@ public actor MediaRangeCacheStore {
                 }
             }
             entry.persist()
+            VideoEngineDebug.log("cache fetch done \(VideoEngineDebug.describe(url)) through=\(cursor)")
             finish(fetch, error: nil)
         } catch {
             entry.persist()
             if LoadingRequestWorker.isNetworkFault(error) { MediaResourceLoader.setUnreachable(url, true) }
+            if !(error is CancellationError) {
+                VideoEngineDebug.log("cache fetch failed \(VideoEngineDebug.describe(url)): \(error.localizedDescription)")
+            }
             finish(fetch, error: error)
         }
     }
@@ -731,6 +742,67 @@ public actor MediaRangeCacheStore {
             try? fileManager.removeItem(at: RangeIndexPersistence.indexURL(forDataURL: url))
             totalBytes -= size
         }
+    }
+
+    // MARK: - Debug
+
+    /// The cache's size limit in bytes.
+    public var debugMaxBytes: Int64 { maxBytes }
+
+    /// Every file in the cache folder, newest first. Reads the folder and the range indexes; for
+    /// a debug screen, not for a render path.
+    public func debugEntries() -> [MediaCacheDebugEntry] {
+        let fileManager = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+        else { return [] }
+        return urls.compactMap { dataURL -> MediaCacheDebugEntry? in
+            let name = dataURL.lastPathComponent
+            guard !name.hasSuffix(".idx"), !name.hasSuffix(".tmp"),
+                  let values = try? dataURL.resourceValues(forKeys: Set(keys)), values.isRegularFile == true
+            else { return nil }
+            let key = dataURL.deletingPathExtension().lastPathComponent
+            let index = files[key]?.index ?? RangeIndexPersistence.load(dataURL: dataURL)
+            let info = index?.contentInfo
+            return MediaCacheDebugEntry(
+                fileName: name,
+                url: debugURLs[key]?.absoluteString,
+                contentType: info?.contentType,
+                totalBytes: info.flatMap { $0.hasKnownLength ? $0.contentLength : nil },
+                storedBytes: index?.downloadedBytes ?? 0,
+                rangeSupported: info?.byteRangeAccessSupported,
+                rangeCount: index?.fragments.count ?? 0,
+                modified: values.contentModificationDate,
+                inUse: active[key, default: 0] > 0)
+        }
+        .sorted { ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }
+    }
+
+    /// Deletes one entry (its data and index). False when a read or fetch is using it.
+    @discardableResult
+    public func debugRemove(fileName: String) -> Bool {
+        let key = (fileName as NSString).deletingPathExtension
+        guard active[key, default: 0] == 0 else { return false }
+        files[key]?.close()
+        files[key] = nil
+        let dataURL = folder.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: dataURL)
+        try? FileManager.default.removeItem(at: RangeIndexPersistence.indexURL(forDataURL: dataURL))
+        VideoEngineDebug.log("cache debug remove \(fileName)")
+        return true
+    }
+
+    /// Deletes every entry nothing is using. Answers how many were deleted and how many were kept
+    /// because they were in use.
+    @discardableResult
+    public func debugRemoveAll() -> (removed: Int, inUse: Int) {
+        var removed = 0
+        var inUse = 0
+        for entry in debugEntries() {
+            if debugRemove(fileName: entry.fileName) { removed += 1 } else { inUse += 1 }
+        }
+        return (removed, inUse)
     }
 
     private func entryFileName(forKey key: String) -> String? {

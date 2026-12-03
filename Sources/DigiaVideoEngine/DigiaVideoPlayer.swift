@@ -591,6 +591,7 @@ public final class DigiaVideoPlayer {
         guard let asset = item.asset as? AVURLAsset, let origin = MediaResourceLoader.originURL(from: asset.url),
               MediaResourceLoader.isSizeUnknown(origin) else { return false }
         let (volume, muted, looping, speed, wantsPlay) = (avPlayer.volume, avPlayer.isMuted, looping, speed, wantsPlay)
+        VideoEngineDebug.log("player: \(VideoEngineDebug.describe(origin)) has no size, opened from the network")
         replace(item: AVPlayerItem(url: origin))
         // The level it had, not a new one: the player's own write, so no observer takes it for the
         // user's.
@@ -643,6 +644,7 @@ public final class DigiaVideoPlayer {
         }
         offlineFailed = true
         offlineWait = nil
+        VideoEngineDebug.log("player: \(VideoEngineDebug.describe(origin)) unreachable and nothing buffered ahead, failed as network")
         notify { $0.videoPlayer(self, didFail: .network, error: nil) }
         return false
     }

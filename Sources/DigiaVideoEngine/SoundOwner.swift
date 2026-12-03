@@ -81,14 +81,17 @@ public final class SoundOwner {
             owner = claimant
             self.reason = reason
             announced = true
+            VideoEngineDebug.log("sound claimed (\(reason)), nobody held it")
             onOwnerChanged?(true)
             return true
         }
         if self.reason == .user, reason == .authored {
+            VideoEngineDebug.log("sound claim (authored) refused: the user's owner keeps it")
             displaced = claimant
             displacedReason = reason
             return false
         }
+        VideoEngineDebug.log("sound taken (\(reason)) from the previous (\(self.reason)) owner")
         displaced = previous
         displacedReason = self.reason
         // The new owner first: the previous one's reaction may ask who owns the sound.
@@ -113,6 +116,7 @@ public final class SoundOwner {
         }
         owner = nil
         announced = false
+        VideoEngineDebug.log("sound released: nobody owns it")
         onOwnerChanged?(false)
     }
 
