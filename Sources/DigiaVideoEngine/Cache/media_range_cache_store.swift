@@ -23,6 +23,7 @@
 
 import CryptoKit
 import Foundation
+import UIKit
 import UniformTypeIdentifiers
 
 /// Stable cache identity for a URL: the hex SHA-256 of its absolute string.
@@ -162,6 +163,12 @@ private final class StoreRegistry: @unchecked Sendable {
         }
         let created = MediaRangeCacheStore(folder: folder, maxBytes: maxBytes)
         stores[key] = created
+        // Process-wide stores live as long as the process: the observer is never removed.
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
+        ) { _ in
+            Task { await created.persistActive() }
+        }
         return created
     }
 }
@@ -211,6 +218,11 @@ public actor MediaRangeCacheStore {
     /// `URLSessionRangeFetchClient.streamResponse` uses for network chunks
     /// (`range_fetch_engine.swift`).
     private static let localReadChunkBytes: Int64 = 64 * 1_024
+
+    /// A running fetch saves its entry's range index after every this many bytes it wrote, so an
+    /// app killed part way through a long download keeps what it downloaded (only the bytes
+    /// since the last save are lost, not the whole fetch).
+    internal static let persistEveryBytes: Int64 = 2 * 1_024 * 1_024
 
     public init(folder: URL, maxBytes: Int64 = MediaRangeCacheStore.defaultMaxBytes, client: (any RangeFetchClient)? = nil) {
         self.folder = folder
@@ -535,6 +547,7 @@ public actor MediaRangeCacheStore {
             var cursor = result.rangeSupported ? offset : 0
             fetch.cursor = cursor
             var writable = entry.isWritable && entry.maxStoredEnd <= maxBytes
+            var unsaved: Int64 = 0
             for try await chunk in result.chunks {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
@@ -544,6 +557,11 @@ public actor MediaRangeCacheStore {
                     if entry.maxStoredEnd + Int64(chunk.count) <= maxBytes {
                         do {
                             try entry.write(chunk, at: chunkStart)
+                            unsaved += Int64(chunk.count)
+                            if unsaved >= Self.persistEveryBytes {
+                                entry.persist()
+                                unsaved = 0
+                            }
                         } catch {
                             // Local I/O failure (ENOSPC, purged Caches dir): stop
                             // persisting this entry but keep serving the bytes
@@ -613,6 +631,13 @@ public actor MediaRangeCacheStore {
                 reader.resume(with: .success(reader.emitted))
             }
         }
+    }
+
+    /// Saves the range index of every entry a read or fetch is using. The app going to the
+    /// background calls it (`shared` observes it), since the app may then be killed with no
+    /// further warning.
+    public func persistActive() {
+        for key in active.keys { files[key]?.persist() }
     }
 
     private func evictIfNeeded() {

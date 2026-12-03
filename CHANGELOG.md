@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- A long download no longer loses its bytes when the app is killed part way. The range index was saved only when a fetch ended; a running fetch now saves it after every 2 MiB it writes (`MediaRangeCacheStore.persistEveryBytes`), and the app going to the background saves every entry in use (`MediaRangeCacheStore.persistActive()`, observed for the process-wide stores). Additive.
+
 - A level written straight on `DigiaVideoPlayer.avPlayer` (`isMuted` or `volume`, as AVKit's mute button does) now reaches the observers as `videoPlayer(_:levelChangedVolume:muted:)`, as `setVolume` and `setMuted` do. A `VideoShowing` takes it as the user's choice: an unmute takes the sound as the user's (and mutes the video that had it), a mute lets it go. Before, a user's unmute from the native controls left two videos audible, an engine-muted video unmuted by the user did not take the sound, and a user-changed owner could still lose it to a new authored video. The player's own writes (a new item's reset, `setVolume`, `setMuted`) are not reported twice.
 
 - A video that never draws now settles. `VideoShowing` fails an item with a video track that plays `firstFrameTimeout` seconds (default 3, `VideoShowing(firstFrameTimeout:)`) with no first frame as `.player(.decode)`: AVFoundation reports nothing for a track no decoder reads (H.264 High 4:4:4), so the surface spun forever and no health was reported. Only playback counts, so a stall, a pause or a slow network never fails. An item with no video track (an audio-only file) shows its still with no spinner, and is not failed. The showing also counts the player's own first frame (`videoPlayer(_:firstFrameWidth:...)`), not only `frameShown()`.
