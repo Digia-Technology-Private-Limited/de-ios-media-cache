@@ -627,8 +627,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         onEnded?()
     }
 
-    /// A level written by anyone but a showing (the controls' mute button, a surface's own
-    /// chrome) is the user's choice (rule 10).
+    /// A level written by anyone but a showing (the controls' mute button, AVKit's mute button
+    /// writing `isMuted` straight, a surface's own chrome) is the user's choice (rule 10): an unmute
+    /// takes the sound as the user's, a mute lets it go.
     public func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {
         guard player === self.player, !pool.sound.isOwnWrite else { return }
         syncSound(userAction: true)

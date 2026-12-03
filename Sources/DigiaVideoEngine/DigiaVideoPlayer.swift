@@ -26,8 +26,9 @@ public protocol DigiaVideoPlayerObserver: AnyObject {
     /// The player was given another item (by the pool or `replace(item:)`) and is left as a new
     /// one: paused, volume 1, unmuted, no loop, speed 1, first frame armed again.
     func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?)
-    /// `setVolume` or `setMuted` was called, by anyone, with the level the player has now. Not sent
-    /// for the reset that comes with a new item (that one is `didResetTo`).
+    /// `setVolume` or `setMuted` was called, by anyone, or `avPlayer.isMuted` or `volume` was
+    /// written straight (AVKit's controls), with the level the player has now. Not sent for the
+    /// reset that comes with a new item (that one is `didResetTo`).
     func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool)
 }
 
@@ -88,6 +89,11 @@ public final class DigiaVideoPlayer {
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
     private var itemObservation: NSKeyValueObservation?
+    /// `isMuted` and `volume` of the native player, so a level written past `setVolume` and
+    /// `setMuted` (the mute button of AVKit's controls) reaches the observers too.
+    private var levelObservations: [NSKeyValueObservation] = []
+    /// The player writes the level itself: its own KVO change is not reported again.
+    private var writingLevel = false
     /// The item the events and the output are attached to.
     private var attachedItem: AVPlayerItem?
     private var looping = false
@@ -119,6 +125,24 @@ public final class DigiaVideoPlayer {
                 self.adopt(player.currentItem)
             }
         }
+        // Inline on main, so the player's own writes are told apart by `writingLevel`.
+        let levelChanged: @Sendable (AVPlayer) -> Void = { [weak self] player in
+            onMain { [weak self] in
+                guard let self, player === self.avPlayer, !self.writingLevel, !self.released else { return }
+                self.notifyLevel()
+            }
+        }
+        levelObservations = [
+            player.observe(\.isMuted, options: [.new]) { player, _ in levelChanged(player) },
+            player.observe(\.volume, options: [.new]) { player, _ in levelChanged(player) },
+        ]
+    }
+
+    /// Writes the native level as the player's own write (`writingLevel`).
+    private func writeLevel(_ body: () -> Void) {
+        writingLevel = true
+        defer { writingLevel = false }
+        body()
     }
 
     // MARK: - Observers
@@ -208,14 +232,17 @@ public final class DigiaVideoPlayer {
     /// neighbours it keeps ready, and the Flutter channel unmutes them with a volume. Tells the
     /// observers the new level (`levelChangedVolume`).
     public func setVolume(_ volume: Float) {
-        avPlayer.isMuted = false
-        avPlayer.volume = min(1, max(0, volume))
+        writeLevel {
+            avPlayer.isMuted = false
+            avPlayer.volume = min(1, max(0, volume))
+        }
         notifyLevel()
     }
 
-    /// Tells the observers the new level (`levelChangedVolume`).
+    /// Tells the observers the new level (`levelChangedVolume`). So does a level written straight
+    /// on `avPlayer` by anyone else (AVKit's mute button).
     public func setMuted(_ muted: Bool) {
-        avPlayer.isMuted = muted
+        writeLevel { avPlayer.isMuted = muted }
         notifyLevel()
     }
 
@@ -307,6 +334,7 @@ public final class DigiaVideoPlayer {
         displayLink?.invalidate()
         displayLink = nil
         itemObservation = nil
+        levelObservations = []
         detachItem()
         outputs.removeAll()
         avPlayer.pause()
@@ -386,8 +414,10 @@ public final class DigiaVideoPlayer {
 
     private func resetState() {
         avPlayer.pause()
-        avPlayer.volume = 1
-        avPlayer.isMuted = false
+        writeLevel {
+            avPlayer.volume = 1
+            avPlayer.isMuted = false
+        }
         wantsPlay = false
         reportedPlaying = false
         looping = false
@@ -474,10 +504,12 @@ public final class DigiaVideoPlayer {
               MediaResourceLoader.isSizeUnknown(origin) else { return false }
         let (volume, muted, looping, speed, wantsPlay) = (avPlayer.volume, avPlayer.isMuted, looping, speed, wantsPlay)
         replace(item: AVPlayerItem(url: origin))
-        // The level it had, not a new one: written past `setVolume`, so no observer is told of a
-        // change.
-        avPlayer.volume = volume
-        avPlayer.isMuted = muted
+        // The level it had, not a new one: the player's own write, so no observer takes it for the
+        // user's.
+        writeLevel {
+            avPlayer.volume = volume
+            avPlayer.isMuted = muted
+        }
         self.looping = looping
         self.speed = speed
         self.wantsPlay = wantsPlay

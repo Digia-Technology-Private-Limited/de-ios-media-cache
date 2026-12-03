@@ -505,6 +505,35 @@ extension EngineTests {
             page.close(); card.close()
         }
 
+        // SO-05, SO-10, UP-04. Fails if: `DigiaVideoPlayer` stops observing `isMuted` straight on its
+        // `AVPlayer` (AVKit's mute button never calls `setMuted`): the unmuted card would play
+        // beside the page, and a mute would leave it owning the sound.
+        @Test("AVKit's mute button writing the AVPlayer is the user's: an unmute takes the sound, a mute lets it go")
+        func avKitMuteButtonIsTheUsers() async throws {
+            let pool = pool()
+            let page = showing(pool), card = showing(pool)
+            var pageTold = 0
+            page.onMutedByOther = { pageTold += 1 }
+            page.show(audible("page", priority: .viewerPage))
+            card.show(VideoShowingSpec(url: movie, key: "card", muted: true, volume: 0.01))
+            #expect(await waitUntilEngine { page.ownsSound })
+            let cardPlayer = try #require(card.player)
+            #expect(await waitUntilEngine { cardPlayer.avPlayer.timeControlStatus != .paused })
+
+            cardPlayer.avPlayer.isMuted = false
+
+            #expect(card.ownsSound)
+            #expect(!page.ownsSound)
+            #expect(pageTold == 1)
+            #expect(page.player?.avPlayer.isMuted == true)
+
+            cardPlayer.avPlayer.isMuted = true
+
+            #expect(!card.ownsSound)
+            #expect(!pool.sound.hasOwner)
+            page.close(); card.close()
+        }
+
         // Fails if: `soundTurnedOn` in `show` stops seeing muted true to false, or is not passed to
         // `syncSound(userAction:)`: the claim would be authored and refused by the page, the card muted again.
         @Test("a spec update that turns the sound on is the user's choice and takes the sound from a story page")
