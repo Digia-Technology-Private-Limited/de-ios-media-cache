@@ -26,6 +26,9 @@ final class LocalOrigin: @unchecked Sendable {
         case status(Int)
         /// Reads the request, then closes the connection with no response.
         case drop
+        /// A 200 with the whole body and no Content-Length, whatever the `Range`: the body ends
+        /// when the connection closes, as a chunked origin that ignores ranges serves it.
+        case unsized(Data, contentType: String)
     }
 
     private let listener: NWListener
@@ -143,11 +146,15 @@ final class LocalOrigin: @unchecked Sendable {
             }
         case let .status(code)?:
             status = code
+        case let .unsized(data, contentType)?:
+            status = 200
+            body = data
+            headers["Content-Type"] = contentType
         case .drop?, nil:
             break
         }
         if status == 404 { log("404 \(lines.first ?? "")") }
-        headers["Content-Length"] = "\(body.count)"
+        if case .unsized? = reply {} else { headers["Content-Length"] = "\(body.count)" }
         headers["Connection"] = "close"
         var text = "HTTP/1.1 \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))\r\n"
         for (name, value) in headers { text += "\(name): \(value)\r\n" }
@@ -212,6 +219,13 @@ final class DeviceRig {
     func movieURL(_ name: String = "movie.mp4", contentType: String = "video/mp4") -> URL {
         let path = "\(origin.folder())/\(name)"
         origin.set(.body(movie, contentType: contentType), for: path)
+        return origin.url(path)
+    }
+
+    /// The Test Kit movie with no Content-Length and no range support (`LocalOrigin.Reply.unsized`).
+    func unsizedMovieURL() -> URL {
+        let path = "\(origin.folder())/movie.mp4"
+        origin.set(.unsized(movie, contentType: "video/mp4"), for: path)
         return origin.url(path)
     }
 

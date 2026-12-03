@@ -95,7 +95,9 @@ public enum VideoShowingState: Equatable {
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
-/// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still.
+/// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still. A new item on
+///    the held player (an origin with no size, played from the network) shows the still until its
+///    own first frame.
 /// 10. One Digia video makes sound at a time (`VideoPlayerPool.sound`). A showing whose player is
 ///    audible (not muted, volume above 0) and playing claims the sound. The video that loses it to
 ///    another, or is refused it, has its player muted and gets `onMutedByOther`. A story page and
@@ -545,6 +547,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             return
         }
         fail(.player(failure))
+    }
+
+    /// The held player was given a new item (an origin with no size now played from the network,
+    /// a decoder-busy replacement): the showing watches it, and the still shows until its own first
+    /// frame (rule 9).
+    public func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?) {
+        guard player === self.player, failure == nil, let item = player.avPlayer.currentItem else { return }
+        firstFrameShown = false
+        watch(item)
     }
 
     public func videoPlayerDidEnd(_ player: DigiaVideoPlayer) {

@@ -513,28 +513,23 @@ public actor MediaRangeCacheStore {
         do {
             let headerRange: Range<Int64>? = fetch.windowEnd.map { offset ..< $0 } ?? offset ..< Int64.max
             let result = try await client.fetch(url: url, range: headerRange)
-            var info: MediaContentInfo?
-            if let total = result.totalLength, total >= 0 {
-                entry.resetIfTotalLengthChanged(to: total)
-                let received = MediaContentInfo(
-                    contentType: mediaCacheUTI(forMimeType: result.contentType, url: url),
-                    contentLength: total,
-                    byteRangeAccessSupported: result.rangeSupported
-                )
-                entry.updateContentInfo(received)
-                info = Self.playable(entry.index.contentInfo, url: url) ?? received
-            } else if entry.index.contentInfo == nil {
-                let created = MediaContentInfo(
-                    contentType: mediaCacheUTI(forMimeType: result.contentType, url: url),
-                    byteRangeAccessSupported: result.rangeSupported
-                )
-                entry.updateContentInfo(created)
-                info = created
+            // No Content-Length and no Content-Range total: such a video is never cached. The URL
+            // is remembered for the session; its player item plays the origin directly
+            // (`DigiaVideoPlayer` swaps a failed cache item for one, `playerItem(for:)` builds one).
+            guard let total = result.totalLength, total >= 0 else {
+                MediaResourceLoader.markSizeUnknown(url)
+                throw URLError(.resourceUnavailable)
             }
-            if let info {
-                for reader in fetch.readers.values {
-                    reader.onResponse(info)
-                }
+            entry.resetIfTotalLengthChanged(to: total)
+            let received = MediaContentInfo(
+                contentType: mediaCacheUTI(forMimeType: result.contentType, url: url),
+                contentLength: total,
+                byteRangeAccessSupported: result.rangeSupported
+            )
+            entry.updateContentInfo(received)
+            let info = Self.playable(entry.index.contentInfo, url: url) ?? received
+            for reader in fetch.readers.values {
+                reader.onResponse(info)
             }
 
             var cursor = result.rangeSupported ? offset : 0

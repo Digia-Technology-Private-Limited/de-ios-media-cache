@@ -447,6 +447,35 @@ extension EngineTests {
             #expect(log.firstFrames == [.firstFrame(width: 320, height: 240, rotation: 0)])
         }
 
+        // CA-13. Guards `playDirectIfSizeUnknown` and the no-size guard in `runFetch`: an origin
+        // that streams with no Content-Length and ignores Range is not cached; the same player
+        // opens the origin directly, and the next item for that URL skips the cache. AVPlayer
+        // itself refuses such a file ("byte range and no content length", -11850), so the showing
+        // ends in the plain failure state at once, never a hang. Through the cache it failed as
+        // `decode`, with only the cache's request.
+        @Test("a video with no size skips the cache: the same player opens the origin, and a refusal fails cleanly")
+        func noSizeSkipsTheCache() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 2)
+            defer { pool.release() }
+            let video = VideoShowing(pool: pool, spinnerDelay: 10)
+            let url = rig.unsizedMovieURL()
+            var failures: [VideoShowingFailure] = []
+            video.onFailure = { failures.append($0) }
+
+            video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true))
+            let player = try #require(video.player)
+
+            #expect(await waitForPlayback { !failures.isEmpty })
+            #expect((player.avPlayer.currentItem?.asset as? AVURLAsset)?.url == url, "the same player opened the origin")
+            #expect(failures == [.player(.network)], "AVPlayer's own refusal, not the cache's decode")
+            #expect(rig.requests.filter { $0.path == url.path }.count >= 2, "the cache's probe, then AVPlayer's own request")
+            #expect(MediaResourceLoader.isSizeUnknown(url))
+            #expect((rig.item(url).asset as? AVURLAsset)?.url == url, "the next item skips the cache")
+            video.close()
+        }
+
         // DEV-18
         // Guards the fall-through to `.network` in `videoFailure(error:errorLogStatus:)`: an origin that closes
         // the connection with no response is a network fault, not an author error (`http`, `decode`).

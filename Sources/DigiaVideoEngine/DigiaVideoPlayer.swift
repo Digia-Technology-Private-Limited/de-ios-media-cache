@@ -459,10 +459,30 @@ public final class DigiaVideoPlayer {
         ) { [weak self] note in
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             MainActor.assumeIsolated {
-                guard let self, self.isCurrent(item) else { return }
+                guard let self, self.isCurrent(item), !self.playDirectIfSizeUnknown(item) else { return }
                 self.notify { $0.videoPlayer(self, didFail: videoFailure(of: item, error: error), error: error) }
             }
         }
+    }
+
+    /// A failed item that read through the range cache from an origin that gave no size
+    /// (`MediaResourceLoader.isSizeUnknown`) is no failure: the player opens the origin directly,
+    /// keeping its level, loop, speed and play intent. The observers get the reset of the new item
+    /// (and re-watch it), never the failure. A direct item that then fails fails as usual.
+    private func playDirectIfSizeUnknown(_ item: AVPlayerItem) -> Bool {
+        guard let asset = item.asset as? AVURLAsset, let origin = MediaResourceLoader.originURL(from: asset.url),
+              MediaResourceLoader.isSizeUnknown(origin) else { return false }
+        let (volume, muted, looping, speed, wantsPlay) = (avPlayer.volume, avPlayer.isMuted, looping, speed, wantsPlay)
+        replace(item: AVPlayerItem(url: origin))
+        // The level it had, not a new one: written past `setVolume`, so no observer is told of a
+        // change.
+        avPlayer.volume = volume
+        avPlayer.isMuted = muted
+        self.looping = looping
+        self.speed = speed
+        self.wantsPlay = wantsPlay
+        applyPlayState()
+        return true
     }
 
     /// The events of an item the player let go are dropped.
@@ -482,6 +502,7 @@ public final class DigiaVideoPlayer {
             // Draw the first frame even when nothing plays.
             displayLink?.isPaused = false
         case .failed:
+            guard !playDirectIfSizeUnknown(item) else { return }
             notify { $0.videoPlayer(self, didFail: videoFailure(of: item), error: item.error) }
         default:
             break

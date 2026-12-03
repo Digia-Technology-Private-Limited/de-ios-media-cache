@@ -73,11 +73,26 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         super.init()
     }
 
+    /// Origins that answered without a size this session (no Content-Length and no
+    /// Content-Range total), by cache identity. Never cached: their items play the origin.
+    private static let sizeUnknownOrigins = SizeUnknownOrigins()
+
+    static func markSizeUnknown(_ url: URL) {
+        sizeUnknownOrigins.insert(mediaCacheIdentity(for: url))
+    }
+
+    /// Whether `url` answered the cache without a size this session: its video plays straight
+    /// from the network, uncached.
+    public static func isSizeUnknown(_ url: URL) -> Bool {
+        sizeUnknownOrigins.contains(mediaCacheIdentity(for: url))
+    }
+
     /// Builds a player item that reads through the range cache.
     /// HLS playlists and live streams bypass the cache: AVPlayer fetches their
-    /// segments itself, so the item is built from the origin URL.
+    /// segments itself, so the item is built from the origin URL. So is an origin
+    /// that gave no size (`isSizeUnknown`).
     public func playerItem(for url: URL) -> AVPlayerItem? {
-        guard Self.isCacheable(url) else { return AVPlayerItem(url: url) }
+        guard Self.isCacheable(url), !Self.isSizeUnknown(url) else { return AVPlayerItem(url: url) }
         guard let assetURL = Self.assetURL(for: url) else { return nil }
         let asset = AVURLAsset(url: assetURL)
         asset.resourceLoader.setDelegate(self, queue: delegateQueue)
@@ -145,4 +160,12 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
         guard let requestURL = loadingRequest.request.url else { return }
         loaders[requestURL.absoluteString]?.remove(AVAssetLoadingRequestAdapter(loadingRequest))
     }
+}
+
+private final class SizeUnknownOrigins: @unchecked Sendable {
+    private let lock = NSLock()
+    private var identities: Set<String> = []
+
+    func insert(_ identity: String) { lock.withLock { _ = identities.insert(identity) } }
+    func contains(_ identity: String) -> Bool { lock.withLock { identities.contains(identity) } }
 }
