@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Network
 import UIKit
 
 
@@ -163,6 +164,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
     private var seq: UInt64 = 0
     /// Tokens from `observeMemoryPressure`, removed in `deinit`.
     private var memoryPressureObservers: [NSObjectProtocol] = []
+    /// What to run when the network comes back (`whenNetworkReturns`), each once.
+    private var networkReturnHandlers: [UUID: @MainActor () -> Void] = [:]
+    /// Started with the first `whenNetworkReturns`; cancelled in `deinit`.
+    private var pathMonitor: NWPathMonitor?
+    private var pathSatisfied = true
 
     public init(
         maxPlayers: Int = maxPoolPlayers(deviceClass: deviceClassFor(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)),
@@ -411,6 +417,46 @@ public final class VideoPlayerPool: @unchecked Sendable {
 
     deinit {
         for observer in memoryPressureObservers { NotificationCenter.default.removeObserver(observer) }
+        pathMonitor?.cancel()
+    }
+
+    // MARK: - Network
+
+    /// Runs `handler` once, the next time the device's network comes back (its path turns
+    /// satisfied after it was not). A showing that failed for the network uses it to try again.
+    @MainActor
+    func whenNetworkReturns(_ handler: @escaping @MainActor () -> Void) -> UUID {
+        if pathMonitor == nil {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let satisfied = path.status == .satisfied
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.pathChanged(satisfied: satisfied) } }
+            }
+            monitor.start(queue: DispatchQueue(label: "tech.digia.engage.video-network", qos: .utility))
+            pathMonitor = monitor
+        }
+        let id = UUID()
+        networkReturnHandlers[id] = handler
+        return id
+    }
+
+    @MainActor
+    func cancelNetworkReturn(_ id: UUID) {
+        networkReturnHandlers[id] = nil
+    }
+
+    @MainActor
+    private func pathChanged(satisfied: Bool) {
+        defer { pathSatisfied = satisfied }
+        if satisfied, !pathSatisfied { networkReturned() }
+    }
+
+    /// The network came back: every waiting handler runs, once. Internal for a test.
+    @MainActor
+    func networkReturned() {
+        let handlers = networkReturnHandlers
+        networkReturnHandlers.removeAll()
+        handlers.values.forEach { $0() }
     }
 
     /// The player `key` holds, if any. The story rail hands it to the viewer.
@@ -424,6 +470,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// Every bookkeeping entry; bounded by the live players and the mounted surfaces (N8).
     @MainActor var bookkeepingCount: Int {
         holders.count + free.count + evictionObservers.values.reduce(0) { $0 + $1.count } + evictedResume.count
+            + networkReturnHandlers.count
     }
 
     /// Playheads kept for keys a replacement took (decision 2a).

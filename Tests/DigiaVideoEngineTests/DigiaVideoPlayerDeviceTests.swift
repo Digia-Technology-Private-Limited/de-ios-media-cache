@@ -523,6 +523,40 @@ extension EngineTests {
             video.close()
         }
 
+        // CA-02, PF-05. Guards the partial finish in `LoadingRequestWorker` and `retryAfterNetwork` in
+        // `VideoShowing`: with the origin unreachable, a video whose head is cached plays that head
+        // (it used to fail at once), fails as a network fault only where the cache ends, and plays on
+        // from there when the network comes back.
+        @Test("offline, a cached head plays, the failure comes where it ends, and the network's return resumes")
+        func offlineCachedHeadPlaysThenResumes() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 2)
+            defer { pool.release() }
+            let url = rig.movieURL()
+            #expect(await rig.warm(url, bytes: 160_000) == 160_000)
+            rig.drop(url)
+            let video = VideoShowing(pool: pool, spinnerDelay: 10)
+            var failures: [VideoShowingFailure] = []
+            video.onFailure = { failures.append($0) }
+
+            video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true))
+            let player = try #require(video.player)
+
+            #expect(await waitForPlayback(timeout: 20) { player.positionMs > 2_000 || !failures.isEmpty })
+            #expect(player.positionMs > 2_000, "the cached head played")
+            #expect(await waitForPlayback(timeout: 20) { !failures.isEmpty })
+            #expect(failures == [.player(.network)])
+
+            rig.restore(url)
+            pool.networkReturned()
+
+            let again = try #require(video.player)
+            #expect(await waitForPlayback(timeout: 20) { again.positionMs > 7_000 }, "plays on past the head")
+            #expect(video.failure == nil)
+            video.close()
+        }
+
         // CA-14. Guards `rangesServed`, `runsToEnd` and the no-range join in `fetchRemote`: an origin
         // that ignores Range but sends its length plays a file whose index (moov) is at its end, so
         // AVPlayer asks for bytes far ahead of the running download. Those wait for the one download

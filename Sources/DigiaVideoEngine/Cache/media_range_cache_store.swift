@@ -535,6 +535,7 @@ public actor MediaRangeCacheStore {
         do {
             let headerRange: Range<Int64>? = fetch.windowEnd.map { offset ..< $0 } ?? offset ..< Int64.max
             let result = try await client.fetch(url: url, range: headerRange)
+            MediaResourceLoader.setUnreachable(url, false)
             // No Content-Length and no Content-Range total: such a video is never cached. The URL
             // is remembered for the session; its player item plays the origin directly
             // (`DigiaVideoPlayer` swaps a failed cache item for one, `playerItem(for:)` builds one).
@@ -604,6 +605,7 @@ public actor MediaRangeCacheStore {
             finish(fetch, error: nil)
         } catch {
             entry.persist()
+            if LoadingRequestWorker.isNetworkFault(error) { MediaResourceLoader.setUnreachable(url, true) }
             finish(fetch, error: error)
         }
     }

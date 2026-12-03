@@ -75,7 +75,21 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     /// Origins that answered without a size this session (no Content-Length and no
     /// Content-Range total), by cache identity. Never cached: their items play the origin.
-    private static let sizeUnknownOrigins = SizeUnknownOrigins()
+    private static let sizeUnknownOrigins = OriginSet()
+
+    /// Origins the last fetch could not reach (a network fault), by cache identity, until one
+    /// answers again.
+    private static let unreachableOrigins = OriginSet()
+
+    static func setUnreachable(_ url: URL, _ unreachable: Bool) {
+        if unreachable { unreachableOrigins.insert(mediaCacheIdentity(for: url)) } else { unreachableOrigins.remove(mediaCacheIdentity(for: url)) }
+    }
+
+    /// Whether the cache's last fetch of `url` failed for the network (offline, the origin not
+    /// reachable), and none has answered since.
+    public static func isUnreachable(_ url: URL) -> Bool {
+        unreachableOrigins.contains(mediaCacheIdentity(for: url))
+    }
 
     static func markSizeUnknown(_ url: URL) {
         sizeUnknownOrigins.insert(mediaCacheIdentity(for: url))
@@ -170,10 +184,11 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 }
 
-private final class SizeUnknownOrigins: @unchecked Sendable {
+private final class OriginSet: @unchecked Sendable {
     private let lock = NSLock()
     private var identities: Set<String> = []
 
     func insert(_ identity: String) { lock.withLock { _ = identities.insert(identity) } }
+    func remove(_ identity: String) { lock.withLock { _ = identities.remove(identity) } }
     func contains(_ identity: String) -> Bool { lock.withLock { identities.contains(identity) } }
 }

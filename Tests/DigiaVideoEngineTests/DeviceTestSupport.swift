@@ -254,6 +254,16 @@ final class DeviceRig {
         return origin.url(path)
     }
 
+    /// Serves the Test Kit movie again at `url` (after `drop(_:)`).
+    func restore(_ url: URL) {
+        origin.set(.body(movie, contentType: "video/mp4"), for: String(url.path.dropFirst()))
+    }
+
+    /// Closes every later connection to `url` with no response: the origin unreachable.
+    func drop(_ url: URL) {
+        origin.set(.drop, for: String(url.path.dropFirst()))
+    }
+
     /// A file of `Resources/media` at a fresh URL.
     func resourceURL(_ name: String, contentType: String = "video/mp4") throws -> URL {
         let file = try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "media"))

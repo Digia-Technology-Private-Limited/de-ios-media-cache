@@ -109,6 +109,11 @@ public final class DigiaVideoPlayer {
     /// Set when a seek that moved the time completes, until the sought frame is copied, so the
     /// link isn't paused before it arrives.
     private var waitingForFrame = false
+    /// Checks, once a second, a player waiting on an origin the cache cannot reach
+    /// (`checkOfflineWait`).
+    private var offlineWait: Task<Void, Never>?
+    /// The current item was failed for an unreachable origin: told once.
+    private var offlineFailed = false
     /// The player was given another item since the last `takeReopened()`.
     private var reopened = false
     private var released = false
@@ -333,6 +338,8 @@ public final class DigiaVideoPlayer {
         released = true
         displayLink?.invalidate()
         displayLink = nil
+        offlineWait?.cancel()
+        offlineWait = nil
         itemObservation = nil
         levelObservations = []
         detachItem()
@@ -430,6 +437,9 @@ public final class DigiaVideoPlayer {
         for entry in outputs { entry.sent = false }
         waitingForFrame = false
         frames.set(nil)
+        offlineWait?.cancel()
+        offlineWait = nil
+        offlineFailed = false
     }
 
     private func detachItem() {
@@ -465,6 +475,7 @@ public final class DigiaVideoPlayer {
                     MainActor.assumeIsolated {
                         guard let self, self.isCurrent(item) else { return }
                         self.reportPlaying(playing)
+                        self.waitingChanged()
                     }
                 }
             },
@@ -515,6 +526,48 @@ public final class DigiaVideoPlayer {
         self.wantsPlay = wantsPlay
         applyPlayState()
         return true
+    }
+
+    /// Offline with part of the video cached: AVPlayer keeps retrying the bytes the cache cannot
+    /// fetch and waits "to minimize stalls" for good, even with seconds buffered. While it waits on
+    /// an origin the cache cannot reach (`MediaResourceLoader.isUnreachable`), it plays what is
+    /// buffered once a second of it is ahead, and fails as `.network` when nothing is: the video
+    /// fails where the cache ends. Anywhere else waiting is AVPlayer's own business.
+    private func waitingChanged() {
+        guard avPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate else {
+            offlineWait?.cancel()
+            offlineWait = nil
+            return
+        }
+        guard offlineWait == nil else { return }
+        offlineWait = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, self.checkOfflineWait() else { return }
+            }
+        }
+    }
+
+    /// One look at a waiting player (`waitingChanged`); false when there is nothing more to watch.
+    private func checkOfflineWait() -> Bool {
+        guard !released, wantsPlay, !offlineFailed, avPlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              let item = attachedItem, item === avPlayer.currentItem else {
+            offlineWait = nil
+            return false
+        }
+        guard let asset = item.asset as? AVURLAsset, let origin = MediaResourceLoader.originURL(from: asset.url),
+              MediaResourceLoader.isUnreachable(origin) else { return true }
+        let now = item.currentTime()
+        let ahead = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(now) }
+            .map { CMTimeRangeGetEnd($0).seconds - now.seconds } ?? 0
+        if ahead >= 1 {
+            avPlayer.playImmediately(atRate: speed)
+            return true
+        }
+        offlineFailed = true
+        offlineWait = nil
+        notify { $0.videoPlayer(self, didFail: .network, error: nil) }
+        return false
     }
 
     /// The events of an item the player let go are dropped.

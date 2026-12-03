@@ -92,7 +92,9 @@ public enum VideoShowingState: Equatable {
 ///    borrow, so two videos never take turns taking each other's player.
 /// 5. Start: a Stage-2 video's kept playhead (taken, busy or reclaimed) wins over `startMs`, which
 ///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
-/// 6. Failure: the player goes back at once; `onFailure` once per opened URL.
+/// 6. Failure: the player goes back at once; `onFailure` once per opened URL. A network failure
+///    tries again when the device's network comes back, from where it failed (a story page from its
+///    start); a cached head plays offline before that failure comes (the range cache).
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still, and never for
@@ -178,6 +180,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private var playerSentFirstFrame = false
     /// The current item has no video track: nothing to wait for, so no spinner (rule 9).
     private var noVideoTrack = false
+    /// Where the player was when it failed for the network; the retry starts there (rule 6).
+    private var failedAtMs: Int64?
+    /// The pool's `whenNetworkReturns` token while a network failure waits to try again.
+    private var networkRetry: UUID?
     /// A start seek waits for the item to be ready, or is on its way: the player starts once it
     /// lands, so it never plays on from where the pool left it, nor from 0.
     private var seekPending = false
@@ -310,6 +316,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// Ends the current showing but keeps the app's background state, so a new URL or key shown
     /// while inactive stays paused until `setAppActive(true)`.
     private func reset() {
+        cancelNetworkRetry()
         releasePlayer()
         spec = nil
         lostPlayer = false
@@ -592,8 +599,30 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         spinnerTask?.cancel()
         // A failed showing plays nothing: its player goes back now.
         releasePlayer()
+        if cause == .player(.network) {
+            networkRetry = pool.whenNetworkReturns { [weak self] in self?.retryAfterNetwork() }
+        }
         refreshState()
         onFailure?(cause)
+    }
+
+    /// The network came back after a network failure: the showing borrows again, from where it
+    /// failed (rule 6).
+    private func retryAfterNetwork() {
+        networkRetry = nil
+        guard failure == .player(.network), let spec, let url = mediaUsableURL(spec.url) else { return }
+        failure = nil
+        request = (spec.key ?? ownKey, url, spec.key == nil)
+        lostAtMs = failedAtMs
+        failedAtMs = nil
+        attemptBorrow()
+        refreshState()
+    }
+
+    private func cancelNetworkRetry() {
+        if let networkRetry { pool.cancelNetworkReturn(networkRetry) }
+        networkRetry = nil
+        failedAtMs = nil
     }
 
     // MARK: - DigiaVideoPlayerObserver
@@ -603,6 +632,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if failure == .decoderBusy {
             decoderBusy(player)
             return
+        }
+        if failure == .network {
+            let time = player.avPlayer.currentTime()
+            failedAtMs = time.isNumeric && time.seconds > 0 ? Int64(time.seconds * 1_000) : nil
         }
         fail(.player(failure))
     }

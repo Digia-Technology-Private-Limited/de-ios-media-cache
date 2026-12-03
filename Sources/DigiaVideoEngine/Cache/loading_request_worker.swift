@@ -209,6 +209,12 @@ internal final class LoadingRequestWorker {
     /// server to answer with the headers.
     internal static let contentInfoProbeBytes = 2
 
+    /// A fault of the network or of reaching the origin: not a cancellation, not an HTTP status.
+    internal static func isNetworkFault(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code != NSURLErrorCancelled
+    }
+
     internal static func finishingError(_ error: any Error) -> NSError {
         if error is CancellationError {
             return NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled, userInfo: nil)
