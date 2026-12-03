@@ -340,11 +340,16 @@ extension EngineTests {
             #expect(reused.avPlayer.currentItem != nil)
         }
 
-        // Guards `onMemoryPressure` (OD-24): idle players (free and parked) are destroyed, and so are the
-        // players held only as the story's previous page, whose holders are told; everything else stays.
-        @Test("memory pressure destroys idle players and the previous-page hold, and nothing else")
+        // Guards `onMemoryPressure` (OD-24, PL-11): idle players (free and parked) are destroyed, and so
+        // are the players held only for story pages not on screen: the plan's neighbours and the page
+        // just left, still at the visible-page rank until the new page's first frame. Their holders are
+        // told. The page on screen (the latest `viewerPage` holder) and anything else held stay.
+        // Fails if: the current page is not told apart by recency (`page` or `left` survives wrongly),
+        // or only `viewerPrev` holds are taken (the left page and the next one stay, as in PL-11).
+        @Test("memory pressure destroys idle players and the holds of story pages not on screen, and nothing else")
         func memoryPressureReleasesIdlePlayers() throws {
             let pool = pool(size: 2)
+            let left = pool.borrow(key: "left", url: url("l"), priority: .viewerPage)
             _ = pool.borrow(key: "page", url: url("p"), priority: .viewerPage)
             _ = pool.borrow(key: "next", url: url("n"), priority: .viewerNext)
             let prev = pool.borrow(key: "prev", url: url("v"), priority: .viewerPrev)
@@ -354,16 +359,16 @@ extension EngineTests {
             let idleB = pool.borrow(key: "idle-b", url: url("y"), priority: .onScreen)
             pool.giveBack(key: "idle-a", player: idleA, priority: .onScreen)
             pool.giveBack(key: "idle-b", player: idleB, priority: .onScreen)
-            var told: [String] = []
-            for key in ["prev", "shared", "next"] { _ = pool.observeEviction(of: key) { told.append(key) } }
+            var told: Set<String> = []
+            for key in ["left", "page", "prev", "shared", "next"] { _ = pool.observeEviction(of: key) { told.insert(key) } }
 
             pool.onMemoryPressure()
 
-            #expect(pool.heldKeys == ["page", "next", "shared"])
-            #expect(told == ["prev"])
-            #expect(prev.avPlayer.currentItem == nil)
+            #expect(pool.heldKeys == ["page", "shared"])
+            #expect(told == ["left", "prev", "next"])
+            #expect(prev.avPlayer.currentItem == nil && left.avPlayer.currentItem == nil)
             #expect(idleA.avPlayer.currentItem == nil && idleB.avPlayer.currentItem == nil)
-            #expect(pool.livePlayerCount == 3)
+            #expect(pool.livePlayerCount == 2)
         }
 
         // Guards `onBackground` and its wiring in `observeMemoryPressure`: a user who leaves for a moment

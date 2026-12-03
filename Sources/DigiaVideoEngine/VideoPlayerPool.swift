@@ -86,7 +86,7 @@ public func deviceClassFor(physicalMemoryBytes: UInt64) -> DeviceClass {
 ///   is shown again (`takeResumeMs`, decision 2a). Nobody takes a player back automatically.
 /// - An extra given back is parked, not destroyed, so a borrow in the next seconds reuses it;
 ///   after `parkSeconds` it is destroyed while the pool is over its size. A memory warning
-///   (`onMemoryPressure`) destroys idle players and the story's previous-page hold. Entering the
+///   (`onMemoryPressure`) destroys idle players and the holds of story pages not on screen. Entering the
 ///   background (`onBackground`) only lets free players go of their items, keeping the players and
 ///   every hold, so a user who switches apps for a moment comes back to warm players.
 /// - Bookkeeping is bounded by the live players (N8), plus eviction observers and at most
@@ -338,7 +338,10 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     /// Memory pressure (OD-24): destroys every free and parked player, and takes back the players
-    /// held only as the story's previous page (the plan borrows it again when it next plans).
+    /// held only for story pages that are not on screen: the neighbours the plan keeps ready, and
+    /// the page just left, which keeps its visible-page rank until the new page's first frame. The
+    /// page on screen is the most recently borrowed holder with a `viewerPage` hold. A page taken
+    /// back gets a new player when it is shown again, and starts over (a story page always does).
     /// Players anything else holds stay. The SDK calls it on a memory warning; entering the
     /// background is `onBackground`.
     @MainActor
@@ -346,8 +349,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
         let idle = free
         free.removeAll()
         idle.forEach { destroy($0.player) }
-        let prevOnly = holders.filter { !$0.value.holds.isEmpty && $0.value.holds.allSatisfy { $0 == .viewerPrev } }
-        for key in prevOnly.keys { evict(key: key) }
+        let current = holders.filter { $0.value.holds.contains(.viewerPage) }.max { $0.value.seq < $1.value.seq }?.key
+        let offScreenPages = holders.filter {
+            $0.key != current && !$0.value.holds.isEmpty && $0.value.holds.allSatisfy(\.isStage1)
+        }
+        for key in offScreenPages.keys { evict(key: key) }
     }
 
     /// The app entered the background: every free player lets go of its item, keeping its playhead
