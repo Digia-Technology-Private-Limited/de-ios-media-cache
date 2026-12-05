@@ -16,6 +16,10 @@ public final class SplashVideoPlayer {
     /// The clip could not be played. The layer stays clear.
     public var onFailed: ((VideoFailure) -> Void)?
 
+    /// The engine player underneath, for a host that draws it by pixel buffers (a Flutter texture)
+    /// instead of `makeLayer()`. Set its `output` before `play(url:)`.
+    public var videoPlayer: DigiaVideoPlayer { player }
+
     private let player: DigiaVideoPlayer
     private let relay = Relay()
 
