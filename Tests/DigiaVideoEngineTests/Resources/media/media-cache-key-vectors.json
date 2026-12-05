@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "description": "Input URL and expected cache key for the engine's mediaCacheKey: only signing and expiry query parameters are removed, every other parameter keeps its original order and encoding, and the #fragment is kept. Every name in the signing list appears in at least one case, so a name added to one stack's list and not the others fails that stack's test.",
+  "source": "Kotlin MediaCacheKeys.kt mediaCacheKey in de-android-media-cache (commit 7c70a48)",
+  "cases": [
+    {
+      "name": "S3 presigned URL: every X-Amz name removed, no question mark left",
+      "input": "https://my-bucket.s3.amazonaws.com/videos/offer.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600&X-Amz-Security-Token=FwoGZXIvYXdz&X-Amz-SignedHeaders=host&x-amz-content-sha256=UNSIGNED-PAYLOAD&X-Amz-Signature=0123456789abcdef",
+      "expected": "https://my-bucket.s3.amazonaws.com/videos/offer.mp4"
+    },
+    {
+      "name": "S3 signature and expiry removed, quality kept",
+      "input": "https://cdn.example.com/offer.mp4?X-Amz-Signature=ab12&X-Amz-Expires=3600&quality=hd",
+      "expected": "https://cdn.example.com/offer.mp4?quality=hd"
+    },
+    {
+      "name": "the same file signed again gives the same key",
+      "input": "https://cdn.example.com/offer.mp4?X-Amz-Signature=ff99&X-Amz-Expires=7200&quality=hd",
+      "expected": "https://cdn.example.com/offer.mp4?quality=hd"
+    },
+    {
+      "name": "Google Cloud Storage V4 URL: every X-Goog name removed, no question mark left",
+      "input": "https://storage.googleapis.com/my-bucket/offer.mp4?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20260101%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20260101T000000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=abcdef0123",
+      "expected": "https://storage.googleapis.com/my-bucket/offer.mp4"
+    },
+    {
+      "name": "Google Cloud Storage older URL: GoogleAccessId, Expires and Signature removed",
+      "input": "https://storage.googleapis.com/my-bucket/offer.mp4?GoogleAccessId=svc%40proj.iam.gserviceaccount.com&Expires=1767225600&Signature=abc%2Fdef%3D%3D",
+      "expected": "https://storage.googleapis.com/my-bucket/offer.mp4"
+    },
+    {
+      "name": "CloudFront signed URL: Policy, Signature, Key-Pair-Id and Expires removed",
+      "input": "https://d111111abcdef8.cloudfront.net/videos/offer.mp4?Policy=eyJTdGF0ZW1lbnQiOltdfQ__&Signature=abc~def_ghi&Key-Pair-Id=APKAEXAMPLE&Expires=1767225600",
+      "expected": "https://d111111abcdef8.cloudfront.net/videos/offer.mp4"
+    },
+    {
+      "name": "Azure account and service SAS: every signing name removed, no question mark left",
+      "input": "https://myaccount.blob.core.windows.net/videos/offer.mp4?sv=2022-11-02&ss=b&srt=co&sp=r&se=2026-01-01T00%3A00%3A00Z&st=2025-12-01T00%3A00%3A00Z&spr=https&sr=b&sip=203.0.113.1&rscc=no-cache&rscd=inline&rsce=gzip&rscl=en&rsct=video%2Fmp4&sig=abc%2Bdef%3D",
+      "expected": "https://myaccount.blob.core.windows.net/videos/offer.mp4"
+    },
+    {
+      "name": "Azure user delegation SAS: key names removed, quality kept",
+      "input": "https://myaccount.blob.core.windows.net/videos/offer.mp4?sv=2022-11-02&sr=b&sp=r&se=2026-01-01T00%3A00%3A00Z&skoid=11111111-1111-1111-1111-111111111111&sktid=22222222-2222-2222-2222-222222222222&skt=2025-12-01T00%3A00%3A00Z&ske=2026-01-01T00%3A00%3A00Z&sks=b&skv=2022-11-02&quality=hd&sig=abc%2Bdef%3D",
+      "expected": "https://myaccount.blob.core.windows.net/videos/offer.mp4?quality=hd"
+    },
+    {
+      "name": "Firebase Storage URL: token removed, alt kept",
+      "input": "https://firebasestorage.googleapis.com/v0/b/my-app.appspot.com/o/videos%2Foffer.mp4?alt=media&token=11111111-2222-3333-4444-555555555555",
+      "expected": "https://firebasestorage.googleapis.com/v0/b/my-app.appspot.com/o/videos%2Foffer.mp4?alt=media"
+    },
+    {
+      "name": "names are matched ignoring upper and lower case, kept names keep their case",
+      "input": "https://cdn.example.com/offer.mp4?SIGNATURE=a&x-AMZ-Date=20260101T000000Z&GoogleAccessID=svc&Quality=HD",
+      "expected": "https://cdn.example.com/offer.mp4?Quality=HD"
+    },
+    {
+      "name": "signing parameters first, middle and last; kept parameters stay in their original order",
+      "input": "https://cdn.example.com/offer.mp4?sig=1&z=1&token=2&y=2&x=3&Expires=9",
+      "expected": "https://cdn.example.com/offer.mp4?z=1&y=2&x=3"
+    },
+    {
+      "name": "fragment after a query: signing removed, fragment kept",
+      "input": "https://cdn.example.com/offer.mp4?sig=1&a=1#t=10",
+      "expected": "https://cdn.example.com/offer.mp4?a=1#t=10"
+    },
+    {
+      "name": "fragment after a query that is only signing: no question mark, fragment kept",
+      "input": "https://cdn.example.com/offer.mp4?sig=1#t=10",
+      "expected": "https://cdn.example.com/offer.mp4#t=10"
+    },
+    {
+      "name": "fragment without a query is unchanged",
+      "input": "https://cdn.example.com/offer.mp4#t=10",
+      "expected": "https://cdn.example.com/offer.mp4#t=10"
+    },
+    {
+      "name": "no query string is unchanged",
+      "input": "https://cdn.example.com/videos/offer.mp4",
+      "expected": "https://cdn.example.com/videos/offer.mp4"
+    },
+    {
+      "name": "a question mark with nothing after it is dropped",
+      "input": "https://cdn.example.com/offer.mp4?",
+      "expected": "https://cdn.example.com/offer.mp4"
+    },
+    {
+      "name": "names that only contain or start like a signing name are kept",
+      "input": "https://cdn.example.com/offer.mp4?signatures=1&expires_at=2&tokens=3&x-amzn-trace-id=4&xx-amz-date=5&x-google-trace=6&policy2=7&sign=8&key-pair=9",
+      "expected": "https://cdn.example.com/offer.mp4?signatures=1&expires_at=2&tokens=3&x-amzn-trace-id=4&xx-amz-date=5&x-google-trace=6&policy2=7&sign=8&key-pair=9"
+    },
+    {
+      "name": "names that only start like a short signing name are kept, and a signing name as a value is kept",
+      "input": "https://cdn.example.com/offer.mp4?start=10&speed=2&session=abc&source=web&sense=5&version=3&mode=se&quality=hd",
+      "expected": "https://cdn.example.com/offer.mp4?start=10&speed=2&session=abc&source=web&sense=5&version=3&mode=se&quality=hd"
+    },
+    {
+      "name": "encoded values are kept byte for byte",
+      "input": "https://cdn.example.com/offer.mp4?plus=a+b&encoded=a%2Bb&space=a%20b&lower=a%2fb&utf8=caf%C3%A9&percent=100%25&sig=1",
+      "expected": "https://cdn.example.com/offer.mp4?plus=a+b&encoded=a%2Bb&space=a%20b&lower=a%2fb&utf8=caf%C3%A9&percent=100%25"
+    },
+    {
+      "name": "a percent-encoded signing name is not decoded, so it is kept",
+      "input": "https://cdn.example.com/offer.mp4?Sig%6Eature=1&a=1",
+      "expected": "https://cdn.example.com/offer.mp4?Sig%6Eature=1&a=1"
+    },
+    {
+      "name": "empty segments stay where they were",
+      "input": "https://cdn.example.com/offer.mp4?a=1&&sig=1&b=2&",
+      "expected": "https://cdn.example.com/offer.mp4?a=1&&b=2&"
+    },
+    {
+      "name": "segments with no equals sign, or with several, are judged by the text before the first equals sign",
+      "input": "https://cdn.example.com/offer.mp4?flag&sig&q=x=y&token=a=b&other&expires",
+      "expected": "https://cdn.example.com/offer.mp4?flag&q=x=y&other"
+    },
+    {
+      "name": "a parameter with an empty name is kept",
+      "input": "https://cdn.example.com/offer.mp4?=x&sig=1&a=1&=",
+      "expected": "https://cdn.example.com/offer.mp4?=x&a=1&="
+    },
+    {
+      "name": "repeated parameters are all kept, and a signing name repeated is removed every time",
+      "input": "https://cdn.example.com/offer.mp4?a=1&sig=1&a=2&SIG=2&a=3",
+      "expected": "https://cdn.example.com/offer.mp4?a=1&a=2&a=3"
+    },
+    {
+      "name": "question marks and signing text inside kept values are not touched",
+      "input": "https://cdn.example.com/offer.mp4?next=/a?sig=1&redirect=https%3A%2F%2Fx%2Fa%3Fsig%3D1&sig=2",
+      "expected": "https://cdn.example.com/offer.mp4?next=/a?sig=1&redirect=https%3A%2F%2Fx%2Fa%3Fsig%3D1"
+    }
+  ]
+}
