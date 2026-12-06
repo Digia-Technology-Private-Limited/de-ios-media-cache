@@ -34,9 +34,7 @@ internal func mediaCacheKey(for url: URL) -> String {
 }
 
 /// Query parameters that sign or expire a URL without changing the bytes it
-/// names (S3 `X-Amz-*`, CloudFront `Signature`/`Expires`/`Key-Pair-Id`/`Policy`,
-/// Azure SAS `sig`/`se`/`st`/`sp`/`sv`, GCS `GoogleAccessId`, Firebase `token`).
-/// Matched case-insensitively; a trailing `*` matches a prefix. Byte-identical to
+/// names. Matched case-insensitively; a trailing `*` matches a prefix. Byte-identical to
 /// Android's `MEDIA_CACHE_SIGNING_QUERY_PARAMS` (media-cache `MediaCacheKeys.kt`).
 internal let mediaCacheSigningQueryParams: [String] = [
     "x-amz-*",

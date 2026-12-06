@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- New `SplashVideoPlayer`: one unpooled, muted, play-once player for a local file that holds its last frame, for the launch splash. `makeLayer()` gives its layer (call it before `play(url:)`), `videoPlayer` is the engine player underneath for a host that draws by pixel buffers, and `onFailed` reports a failure. It never touches `AVAudioSession`.
+
+- `mediaCacheIdentity(of:)` is now public: the cache identity of a raw URL string, the one `mediaCacheKey` hashes.
+
+- The cache keys of Azure SAS and GCS V4 signed URLs changed, to match Android and the backend. A video cached by an earlier version under such a URL downloads once more.
 - The player's own level or rate, reported late by AVPlayer, is no longer taken for someone else's. AVPlayer reports writes made while a player starts again some 20 ms later, its getters passing through the values written before, so a video the engine unmuted and muted again (a PiP refused the sound, then shown muted) read as the user's unmute and took the sound from the user's owner, leaving nobody audible (SO-04, UP-04 on Flutter iOS), and a late 0 → 1 of the engine's own pause could read as AVKit's play. `DigiaVideoPlayer` now takes a change it did not write as someone else's only once it has lasted `externalSettleDelay` (0.15 s); a showing makes no authored claim while one settles, so AVKit's play or unmute is never refused first. `levelChangedVolume` for a straight write and `videoPlayerPlayedByOther` now come that much later.
 
 - A play started straight on `DigiaVideoPlayer.avPlayer` (AVKit's play button sets its rate) now reaches the observers as `videoPlayerPlayedByOther(_:)` (new, with an empty default), and a `VideoShowing` that is not a story page takes it as `userPlay()`: an audible video the user plays takes the sound from a user's owner, which is muted and told. Before, the play was claimed as authored, refused, and the video muted as it started (UP-01). The player's own starts (`play()`, a speed change, a loop restart, the offline resume) are not reported, and a muted video still plays muted.
