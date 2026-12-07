@@ -18,9 +18,11 @@ public final class SplashVideoPlayer {
     /// Call before `play(url:)`, or the first frame is missed.
     public func makeLayer() -> AVPlayerLayer { videoPlayer.makeLayer() }
 
-    public func play(url: URL) {
+    /// With `loop`, the clip restarts from the start each time it ends and never reports an end.
+    public func play(url: URL, loop: Bool = false) {
         videoPlayer.setURL(url)
         videoPlayer.setMuted(true)
+        videoPlayer.setLooping(loop)
         videoPlayer.play()
     }
 
