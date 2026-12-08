@@ -22,6 +22,7 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
     private var chunkDelayNanoseconds: UInt64 = 0
     private var failAllCalls = false
     private var observedCancellation = false
+    private var breakNextAfter: Int?
 
     internal func setBehavior(url: URL, body: Data, contentType: String? = "video/mp4", totalLength: Int64? = nil, rangeSupported: Bool = true) {
         behaviors[url.absoluteString] = Behavior(
@@ -41,6 +42,11 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
     internal func setChunking(size: Int, delayNanoseconds: UInt64) {
         chunkSize = size
         chunkDelayNanoseconds = delayNanoseconds
+    }
+
+    /// The next fetch delivers `bytes` of its body, then the connection drops.
+    internal func breakNextFetch(after bytes: Int) {
+        breakNextAfter = bytes
     }
 
     internal func enableFailAllCalls() {
@@ -90,6 +96,19 @@ internal final actor FakeRangeFetchClient: RangeFetchClient {
             slice = lower < upper ? behavior.body.subdata(in: lower ..< upper) : Data()
         } else {
             slice = behavior.body
+        }
+        if let cut = breakNextAfter {
+            breakNextAfter = nil
+            let delivered = slice.prefix(cut)
+            return RangeFetchResponse(
+                contentType: behavior.contentType,
+                totalLength: total,
+                rangeSupported: behavior.rangeSupported,
+                chunks: AsyncThrowingStream { continuation in
+                    continuation.yield(Data(delivered))
+                    continuation.finish(throwing: URLError(.networkConnectionLost))
+                }
+            )
         }
         let size = chunkSize
         let pause = chunkDelayNanoseconds
@@ -203,6 +222,26 @@ struct MediaRangeCacheStoreTests {
         #expect(data == body.subdata(in: 10 ..< 20))
         #expect(await fake.callCount() == 1)
         #expect(await fake.recordedRanges().first == (10 ..< 20))
+    }
+
+    // Fails if a fetch that broke off leaves anything that stops the next warm asking the
+    // network: the `fetches[fetch.id] = nil` in `finish`, or a stored length/range past what was written.
+    @Test("a warm that broke off fetches only the rest on the next warm")
+    func brokenOffWarmResumesOnTheNextWarm() async throws {
+        let fake = FakeRangeFetchClient()
+        let url = videoURL()
+        let body = patternBody(count: 8_192)
+        await fake.setBehavior(url: url, body: body)
+        await fake.breakNextFetch(after: 3_000)
+        let (store, folder) = makeStore(fake: fake)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        await #expect(throws: URLError.self) { try await store.warm(url: url, offset: 0, length: 8_192) }
+        try await store.warm(url: url, offset: 0, length: 8_192)
+
+        #expect(await fake.recordedRanges() == [0 ..< 8_192, 3_000 ..< 8_192])
+        #expect(try await store.read(url: url, offset: 0, length: 8_192) == body)
+        #expect(await fake.callCount() == 2)
     }
 
     @Test("repeat read of the same range performs zero fetches")
