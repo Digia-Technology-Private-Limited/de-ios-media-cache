@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Cached videos play on iOS 17. The cache wrapped an origin as `digia-media-cache://https://host/…`; iOS 17 parses the origin's `:` into the host part and drops it, so the loader asked for `https//host/…` and every cached video failed. The wrapped URL now only prefixes the scheme (`digia-media-cache-https://host/…`). `MediaResourceLoader.scheme` is now that prefix, not the whole scheme.
+- The sound goes back to the video it was taken from (#3). A video that took another's sound (a PiP over an inline video) and then let go (closed, paused, muted) left the other muted: the inline video stayed silent after the PiP closed. `SoundOwner.release` now offers the sound to the claimant it last took it from or refused (`SoundClaimant.soundReturned()`, new, default declines), and a `VideoShowing` whose player the engine muted unmutes it and owns the sound. A video the user or the host set a level on since (a surface that showed the mute on its own icon) stays as it was.
 
 - New `SplashVideoPlayer`: one unpooled, muted, play-once player for a local file that holds its last frame, for the launch splash. `makeLayer()` gives its layer (call it before `play(url:)`), `videoPlayer` is the engine player underneath for a host that draws by pixel buffers, and `onFailed` reports a failure. It never touches `AVAudioSession`.
 

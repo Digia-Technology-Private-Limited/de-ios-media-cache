@@ -431,6 +431,49 @@ extension EngineTests {
             page.close(); mounted.close()
         }
 
+        // #3. Fails if: `release` stops offering the sound back to the claimant it displaced, or
+        // `soundReturned()` stops unmuting the player the engine muted: an inline video whose sound a
+        // PiP took stayed muted after the PiP closed.
+        @Test("the video that lost the sound gets it back when the one that took it closes")
+        func soundReturnsWhenTheTakerCloses() async throws {
+            let pool = pool()
+            let inline = showing(pool), pip = showing(pool)
+            inline.show(audible("inline"))
+            #expect(await waitUntilEngine { inline.ownsSound })
+            pip.show(audible("pip"))
+            #expect(await waitUntilEngine { pip.ownsSound })
+            #expect(inline.player?.avPlayer.isMuted == true)
+
+            pip.close()
+
+            #expect(inline.ownsSound)
+            #expect(pool.sound.currentOwner != nil)
+            #expect(inline.player?.avPlayer.isMuted == false)
+            inline.close()
+        }
+
+        // Fails if: `silencedByOther` is not cleared when the host writes a level (`show`): a surface
+        // that took the mute into its own state (a PiP's mute icon) would be unmuted behind its back.
+        @Test("a video whose host took the engine's mute as its own stays muted when the sound frees")
+        func hostKeptMuteStaysMuted() async throws {
+            let pool = pool()
+            let floater = showing(pool), other = showing(pool)
+            floater.show(audible("floater"))
+            #expect(await waitUntilEngine { floater.ownsSound })
+            other.show(audible("other"))
+            #expect(await waitUntilEngine { other.ownsSound })
+            var mutedSpec = audible("floater")
+            mutedSpec.muted = true
+            floater.show(mutedSpec)
+
+            other.close()
+
+            #expect(!floater.ownsSound)
+            #expect(!pool.sound.hasOwner)
+            #expect(floater.player?.avPlayer.isMuted == true)
+            floater.close()
+        }
+
         // Fails if: `syncSound` stops letting go of the sound when the player is paused.
         @Test("pausing the owner lets go of the sound, and leaves its player's level alone")
         func pausingTheOwnerReleases() async throws {
@@ -530,8 +573,10 @@ extension EngineTests {
 
             cardPlayer.avPlayer.isMuted = true
 
+            // The card lets go, and the page it took the sound from gets it back (#3).
             #expect(await waitUntilEngine { !card.ownsSound })
-            #expect(!pool.sound.hasOwner)
+            #expect(page.ownsSound)
+            #expect(page.player?.avPlayer.isMuted == false)
             page.close(); card.close()
         }
 
