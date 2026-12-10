@@ -34,12 +34,11 @@ internal func mediaCacheKey(for url: URL) -> String {
 }
 
 /// Query parameters that sign or expire a URL without changing the bytes it
-/// names (S3 `X-Amz-*`, CloudFront `Signature`/`Expires`/`Key-Pair-Id`/`Policy`,
-/// Azure SAS `sig`/`se`/`st`/`sp`/`sv`, GCS `GoogleAccessId`, Firebase `token`).
-/// Matched case-insensitively; a trailing `*` matches a prefix. Byte-identical to
+/// names. Matched case-insensitively; a trailing `*` matches a prefix. Byte-identical to
 /// Android's `MEDIA_CACHE_SIGNING_QUERY_PARAMS` (media-cache `MediaCacheKeys.kt`).
 internal let mediaCacheSigningQueryParams: [String] = [
     "x-amz-*",
+    "x-goog-*",
     "signature",
     "expires",
     "key-pair-id",
@@ -49,6 +48,22 @@ internal let mediaCacheSigningQueryParams: [String] = [
     "st",
     "sp",
     "sv",
+    "sr",
+    "spr",
+    "skoid",
+    "sktid",
+    "skt",
+    "ske",
+    "sks",
+    "skv",
+    "ss",
+    "srt",
+    "sip",
+    "rscc",
+    "rscd",
+    "rsce",
+    "rscl",
+    "rsct",
     "token",
     "googleaccessid",
 ]
@@ -67,7 +82,12 @@ private func isMediaCacheSigningParam(_ name: Substring) -> Bool {
 /// other parameter is kept in order with its original encoding, because it may
 /// select different bytes (`q=a%2Bb` and `q=a+b` stay two entries).
 internal func mediaCacheIdentity(for url: URL) -> String {
-    let raw = url.absoluteString
+    mediaCacheIdentity(of: url.absoluteString)
+}
+
+/// The same identity for a raw URL string, exactly as Android's `mediaCacheKey(String)` and the backend's
+/// `mediaCacheKey` compute it. Public so the SDK can look up a backend-made poster by the video's key.
+public func mediaCacheIdentity(of raw: String) -> String {
     guard let queryStart = raw.firstIndex(of: "?") else { return raw }
     let fragmentStart = raw[queryStart...].firstIndex(of: "#")
     let queryEnd = fragmentStart ?? raw.endIndex
