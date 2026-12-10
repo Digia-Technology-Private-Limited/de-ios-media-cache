@@ -474,6 +474,55 @@ extension EngineTests {
             floater.close()
         }
 
+        // #2. Fails if: `interruptionBegan` stops muting (`setMuted(true)`), stops letting the sound go
+        // first (`syncSound()`), stops telling the view (`onMutedByOther`), or stops playing again
+        // (`applyPlaying(true, ...)`): another app's music paused the Digia video. Fails too if
+        // `interruptionEnded` stops giving the sound back on resume.
+        @Test("another app's audio mutes the audible video, which plays on; resume gives its sound back")
+        func interruptionMutesAndResumeGivesSoundBack() async throws {
+            let pool = pool()
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { video.ownsSound })
+            let player = try #require(video.player)
+            player.avPlayer.pause()  // what the system does when the session is interrupted
+
+            video.interruptionBegan()
+
+            #expect(player.avPlayer.isMuted)
+            #expect(!pool.sound.hasOwner, "the session mixes again")
+            #expect(told == 1)
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused }, "it plays on")
+
+            video.interruptionEnded(shouldResume: true)
+
+            #expect(!player.avPlayer.isMuted)
+            #expect(await waitUntilEngine { video.ownsSound }, "claimed once the restart settles")
+            video.close()
+        }
+
+        // #2. Fails if: a level the host or user set after the interruption does not clear
+        // `mutedByInterruption`: a surface that showed the mute on its own icon would be unmuted.
+        @Test("a video whose host took the interruption's mute stays muted when it ends")
+        func interruptionMuteTakenByHostStays() async throws {
+            let pool = pool()
+            let video = showing(pool)
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { video.ownsSound })
+            video.interruptionBegan()
+            var muted = audible("a")
+            muted.muted = true
+            video.show(muted)
+
+            video.interruptionEnded(shouldResume: true)
+
+            #expect(video.player?.avPlayer.isMuted == true)
+            #expect(!video.ownsSound)
+            video.close()
+        }
+
         // Fails if: `syncSound` stops letting go of the sound when the player is paused.
         @Test("pausing the owner lets go of the sound, and leaves its player's level alone")
         func pausingTheOwnerReleases() async throws {

@@ -207,6 +207,14 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The engine muted this audible player because another video took or refused it the sound;
     /// cleared once the user or the host sets a level, so only the engine's own mute is undone.
     private var silencedByOther = false
+    /// Muted because another app's audio interrupted the session (#2); its sound comes back when
+    /// the interruption ends with resume, unless the user or the host set a level since.
+    private var mutedByInterruption = false
+    /// When the player last went from playing to paused while this showing wanted it playing: the
+    /// system's pause for an interruption can reach `watchRate` before the interruption does.
+    private var playingPausedAt: Date?
+    /// `AVAudioSession.interruptionNotification`, removed in `deinit`.
+    private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
 
     private final class SoundClaim: SoundClaimant {
         private(set) weak var showing: VideoShowing?
@@ -224,6 +232,25 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         self.spinnerDelay = spinnerDelay
         self.stallReleaseDelay = stallReleaseDelay
         self.firstFrameTimeout = firstFrameTimeout
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+                .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            let options = AVAudioSession.InterruptionOptions(
+                rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            MainActor.assumeIsolated {
+                switch type {
+                case .began: self?.interruptionBegan()
+                case .ended: self?.interruptionEnded(shouldResume: options.contains(.shouldResume))
+                default: break
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
     }
 
     /// Mount and update in one: a new URL or key closes the old showing and opens the new one;
@@ -238,6 +265,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         var soundTurnedOn = false
         if old.volume != spec.volume || old.muted != spec.muted {
             silencedByOther = false
+            mutedByInterruption = false
             writeLevel(of: player, volume: spec.volume, muted: spec.muted)
             soundTurnedOn = (old.muted && !spec.muted) || (old.volume <= 0 && spec.volume > 0)
         }
@@ -423,6 +451,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         let leaving = player
         releaseSound(handingOver: true)
         silencedByOther = false
+        mutedByInterruption = false
+        playingPausedAt = nil
         forgetPlayState()
         leaving?.remove(observer: self)
         unwatch()
@@ -522,6 +552,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                       self.spec?.priority.isStage1 == false else { return }
                 let playing = player.timeControlStatus != .paused
                 if !playing, VideoPlayerPool.isFinished(player) { return }
+                if !playing, self.wantsPlaying { self.playingPausedAt = Date() }
                 self.wantsPlaying = playing
             }
         }
@@ -673,6 +704,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {
         guard player === self.player, !pool.sound.isOwnWrite else { return }
         silencedByOther = false
+        mutedByInterruption = false
         syncSound(userAction: true)
     }
 
@@ -746,9 +778,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         pool.sound.release(soundClaim)
     }
 
-    /// Another claimant took the sound: this showing's player goes quiet, unless the new owner holds
-    /// this very player (a story's next page, a replay, a rail card's handover): the sound goes on
-    /// there, so nothing here is muted or reported.
     /// The video that took this one's sound, or was refused to it, let go (rule 10): a player the
     /// engine muted while it still plays gets its sound back and owns it, as nothing else asked.
     private func soundReturned() -> Bool {
@@ -760,6 +789,34 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         return true
     }
 
+    /// Another app's audio interrupted the session, and the system paused the player (#2): an
+    /// audible video that was playing goes on playing, muted, as feed videos do beside music. It
+    /// lets the sound go first, so the session mixes again before it plays, and the view shows the
+    /// mute, so the user's unmute takes the sound back. Internal for a test.
+    func interruptionBegan() {
+        guard let player, failure == nil, !appPaused, player.isAudible, player.hasAudioTrack else { return }
+        let pausedJustNow = playingPausedAt.map { Date().timeIntervalSince($0) < 1 } ?? false
+        guard wantsPlaying || pausedJustNow else { return }
+        mutedByInterruption = true
+        pool.sound.ownWrite { player.setMuted(true) }
+        syncSound()
+        onMutedByOther?()
+        applyPlaying(true, byUser: false)
+    }
+
+    /// The interruption ended. With resume (a call ended, the other app let go), a video this
+    /// showing muted for it gets its sound back, unless a level was set since. Internal for a test.
+    func interruptionEnded(shouldResume: Bool) {
+        guard mutedByInterruption else { return }
+        mutedByInterruption = false
+        guard shouldResume, let player, failure == nil else { return }
+        pool.sound.ownWrite { player.setMuted(false) }
+        syncSound()
+    }
+
+    /// Another claimant took the sound: this showing's player goes quiet, unless the new owner holds
+    /// this very player (a story's next page, a replay, a rail card's handover): the sound goes on
+    /// there, so nothing here is muted or reported.
     private func soundTaken(by newOwner: SoundClaimant) {
         ownsSound = false
         if let player, (newOwner as? SoundClaim)?.showing?.player === player { return }
