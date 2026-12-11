@@ -497,10 +497,10 @@ extension EngineTests {
         // CA-13. Guards `playDirectIfSizeUnknown` and the no-size guard in `runFetch`: an origin
         // that streams with no Content-Length and ignores Range is not cached; the same player
         // opens the origin directly, and the next item for that URL skips the cache. AVPlayer
-        // itself refuses such a file ("byte range and no content length", -11850), so the showing
-        // ends in the plain failure state at once, never a hang. Through the cache it failed as
-        // `decode`, with only the cache's request.
-        @Test("a video with no size skips the cache: the same player opens the origin, and a refusal fails cleanly")
+        // itself refuses such a file ("byte range and no content length", -11850), a network
+        // fault, so the showing holds and tries again (rule 11) instead of failing. Through the
+        // cache it failed as `decode`, with only the cache's request.
+        @Test("a video with no size skips the cache: the same player opens the origin, and a refusal is a network wait")
         func noSizeSkipsTheCache() async throws {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
@@ -513,21 +513,24 @@ extension EngineTests {
 
             video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true))
             let player = try #require(video.player)
+            let log = EventLog(player)
 
-            #expect(await waitForPlayback { !failures.isEmpty })
+            #expect(await waitForPlayback { !log.failures.isEmpty })
             #expect((player.avPlayer.currentItem?.asset as? AVURLAsset)?.url == url, "the same player opened the origin")
-            #expect(failures == [.player(.network)], "AVPlayer's own refusal, not the cache's decode")
+            #expect(log.failures.first == .network, "AVPlayer's own refusal, not the cache's decode")
+            #expect(failures.isEmpty && video.failure == nil, "a network fault is no failure")
             #expect(rig.requests.filter { $0.path == url.path }.count >= 2, "the cache's probe, then AVPlayer's own request")
             #expect(MediaResourceLoader.isSizeUnknown(url))
             #expect((rig.item(url).asset as? AVURLAsset)?.url == url, "the next item skips the cache")
             video.close()
         }
 
-        // CA-02, PF-05. Guards the partial finish in `LoadingRequestWorker` and `retryAfterNetwork` in
-        // `VideoShowing`: with the origin unreachable, a video whose head is cached plays that head
-        // (it used to fail at once), fails as a network fault only where the cache ends, and plays on
-        // from there when the network comes back.
-        @Test("offline, a cached head plays, the failure comes where it ends, and the network's return resumes")
+        // CA-02, PF-05. Guards the partial finish in `LoadingRequestWorker` and the pool handler of
+        // `armNetworkRetry` in `VideoShowing`: with the origin unreachable, a video whose head is
+        // cached plays that head, then waits where the cache ends, with the spinner and no failure
+        // (the view drew no first frame here: before it a network fault holds too), and plays on from
+        // there when the network comes back. The timer is set far off, so only the return can.
+        @Test("offline before its first frame, a cached head plays, the video waits where it ends, and the network's return resumes")
         func offlineCachedHeadPlaysThenResumes() async throws {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
@@ -536,31 +539,69 @@ extension EngineTests {
             let url = rig.movieURL()
             #expect(await rig.warm(url, bytes: 160_000) == 160_000)
             rig.drop(url)
-            let video = VideoShowing(pool: pool, spinnerDelay: 10)
+            let video = VideoShowing(pool: pool, spinnerDelay: 60, stallSpinnerDelay: 0.3, networkRetryDelay: 600)
             var failures: [VideoShowingFailure] = []
             video.onFailure = { failures.append($0) }
 
             video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true))
             let player = try #require(video.player)
+            let log = EventLog(player)
 
-            #expect(await waitForPlayback(timeout: 20) { player.positionMs > 2_000 || !failures.isEmpty })
+            #expect(await waitForPlayback(timeout: 20) { player.positionMs > 2_000 || !log.failures.isEmpty })
             #expect(player.positionMs > 2_000, "the cached head played")
-            #expect(await waitForPlayback(timeout: 20) { !failures.isEmpty })
-            #expect(failures == [.player(.network)])
+            #expect(await waitForPlayback(timeout: 20) { log.failures == [.network] }, "the player reported the network fault")
+            #expect(failures.isEmpty && video.failure == nil, "and the showing shows no failure")
+            #expect(video.player === player)
+            #expect(await waitForPlayback(timeout: 3) { video.showSpinner }, "it waits with the spinner, after the stall delay")
 
             rig.restore(url)
             pool.networkReturned()
 
-            let again = try #require(video.player)
-            #expect(await waitForPlayback(timeout: 20) { again.positionMs > 7_000 }, "plays on past the head")
-            #expect(video.failure == nil)
+            #expect(await waitForPlayback(timeout: 20) { player.positionMs > 7_000 }, "plays on past the head")
+            #expect(video.failure == nil && failures.isEmpty)
             video.close()
         }
 
-        // Guards the `firstFrameShown` branch of `didFail` in `VideoShowing` and the pool handler of
-        // `armNetworkRetry`: the same offline head as above, but the view drew the first frame, so the
-        // network failure is no failure. The video keeps its player and shows the spinner, and the
-        // network's return resumes it where it stopped. The timer is set far off, so only the return can.
+        // Guards `hasFailed` counting an item the player told failed for an unreachable origin
+        // (`offlineFailed`), and the timer of `armNetworkRetry`: with only the header of the file cached (the
+        // moov box and the first bytes of the media, 9 KB) the item is ready, and a try that fails again
+        // while the origin is still down leaves it waiting for good: AVPlayer never asks the cache for its
+        // bytes again. So the origin stays down through the first timed try, and the try after it, with the
+        // origin back (the path never changes here), must play on a new item.
+        @Test("offline with only the header cached, a video waits with the spinner, and the timed try plays it when the origin returns")
+        func offlineHeaderOnlyWaitsThenPlays() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 2)
+            defer { pool.release() }
+            let url = rig.movieURL()
+            #expect(await rig.warm(url, bytes: 9_000) == 9_000)
+            rig.drop(url)
+            let video = VideoShowing(pool: pool, spinnerDelay: 10, stallSpinnerDelay: 0.3, networkRetryDelay: 1)
+            var failures: [VideoShowingFailure] = []
+            video.onFailure = { failures.append($0) }
+
+            video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true))
+            let player = try #require(video.player)
+            let log = EventLog(player)
+
+            #expect(await waitForPlayback(timeout: 20) { log.failures.contains(.network) }, "the player reported the network fault")
+            #expect(failures.isEmpty && video.failure == nil, "and the showing shows no failure")
+            #expect(await waitForPlayback { video.showSpinner }, "it waits with the spinner")
+            // The first timed try is 1 s after the failure and finds the origin still down; the next is 2 s later.
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            #expect(video.failure == nil && failures.isEmpty, "a try that fails again is no failure")
+
+            rig.restore(url)
+            #expect(await waitForPlayback(timeout: 30) { player.positionMs > 2_000 }, "the timed try plays")
+            #expect(video.failure == nil && failures.isEmpty)
+            video.close()
+        }
+
+        // Guards the pool handler of `armNetworkRetry` and the spinner over the last frame: the same offline
+        // head as above, but the view drew the first frame. The video keeps its player and shows the
+        // spinner, and the network's return resumes it where it stopped. The timer is set far off, so only
+        // the return can.
         @Test("offline after its first frame, a video holds with the spinner, and the network's return resumes it")
         func offlineAfterFirstFrameHoldsThenResumes() async throws {
             let rig = try await DeviceRig.make()
@@ -590,12 +631,14 @@ extension EngineTests {
             rig.restore(url)
             pool.networkReturned()
 
-            var lowest = Int64.max
+            // The try plays a new item, which reads 0 until its seek lands: it must never pass through the part
+            // before the stop, as a replay from the start would.
+            var replayed = false
             #expect(await waitForPlayback(timeout: 20) {
-                lowest = min(lowest, player.positionMs)
+                if (1_000 ..< stoppedAt - 500).contains(player.positionMs) { replayed = true }
                 return player.positionMs > 7_000
             }, "plays on past the head")
-            #expect(lowest >= stoppedAt - 500, "from where it stopped, not from the start")
+            #expect(!replayed, "from where it stopped, not from the start")
             #expect(await waitForPlayback { !video.showSpinner })
             #expect(failures.isEmpty && video.failure == nil)
             video.close()

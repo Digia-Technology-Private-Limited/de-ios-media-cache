@@ -46,6 +46,7 @@ public struct VideoShowingSpec: Equatable {
 public enum VideoShowingFailure: Equatable, Sendable {
     /// The URL is not usable; nothing was borrowed.
     case invalidURL
+    /// The player's failure. Never `.network`: a network failure waits and tries again (rule 11).
     case player(VideoFailure)
 }
 
@@ -93,10 +94,9 @@ public enum VideoShowingState: Equatable {
 ///    borrow, so two videos never take turns taking each other's player.
 /// 5. Start: a Stage-2 video's kept playhead (taken, busy or reclaimed) wins over `startMs`, which
 ///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
-/// 6. Failure: the player goes back at once; `onFailure` once per opened URL. A network failure
-///    tries again when the device's network comes back, from where it failed (a story page from its
-///    start); a cached head plays offline before that failure comes (the range cache). A video
-///    that already showed its first frame does not fail for the network (rule 11).
+/// 6. Failure: the player goes back at once; `onFailure` once per opened URL. HTTP and decode
+///    failures, and an unusable URL, fail so; a network failure does not, before the first frame
+///    or after it (rule 11). A cached head plays offline before that wait begins (the range cache).
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still, and never for
@@ -122,14 +122,18 @@ public enum VideoShowingState: Equatable {
 /// 11. A video that showed its first frame and then waits for data (`timeControlStatus` waiting
 ///    to play to minimize stalls, or for the network, below) for `stallSpinnerDelay` shows
 ///    `showSpinner` over its last frame, also with a still. It goes when the video plays again, is
-///    paused or the app is inactive, fails, closes or opens another URL. A network failure after
-///    the first frame is no failure: no `failure`, no `onFailure`, no failed box. The showing
-///    keeps its player and the last frame, waits, and tries again when the device's network comes
-///    back, and every `networkRetryDelay` seconds meanwhile (doubling, up to 30 s),
-///    since a bad connection or a server fault leaves the network's path up and nothing to hear.
-///    Each try gives the hold back and borrows again, from where it stopped; the wait ends when
-///    the video plays. HTTP and decode failures, and a network failure before the first frame,
-///    fail as before.
+///    paused or the app is inactive, fails, closes or opens another URL. A network failure is no
+///    failure, before the first frame as after it: no `failure`, no `onFailure`, no failed box.
+///    The showing keeps its player and its still or last frame, waits, and tries again when the
+///    device's network comes back, and every `networkRetryDelay` seconds meanwhile (doubling, up
+///    to 30 s), since a bad connection or a server fault leaves the network's path up and nothing
+///    to hear. Each try gives the hold back and borrows again, from where it stopped (a story page
+///    from its start); the wait ends when the video plays. Before the first frame the wait shows
+///    `showSpinner` after `stallSpinnerDelay` too, also with a still, and it goes the same way. An
+///    unreachable host reads as no network, so such a video waits with its spinner instead of
+///    failing: the surface's own time bounds it (a story page's, a PiP's). HTTP and decode
+///    failures fail as before, and so does the first-frame watchdog of rule 9, which only a video
+///    that plays can trip.
 ///
 /// Main actor only.
 @MainActor
@@ -202,12 +206,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private var playerSentFirstFrame = false
     /// The current item has no video track: nothing to wait for, so no spinner (rule 9).
     private var noVideoTrack = false
-    /// Where the player was when it failed for the network; the retry starts there (rule 6).
+    /// Where the player was when it failed for the network; the retry starts there (rule 11).
     private var failedAtMs: Int64?
     /// The pool's `whenNetworkReturns` token while a network failure waits to try again.
     private var networkRetry: UUID?
-    /// The video showed its first frame and then failed for the network: it keeps its player and
-    /// last frame and tries again (rule 11). Until it plays again, or fails, closes or gives up.
+    /// The video failed for the network, with or without a first frame: it keeps its player and its
+    /// still or last frame and tries again (rule 11). Until it plays again, or fails, closes or
+    /// gives up.
     private var networkStall = false
     /// Tries again every `networkRetryDelay`, growing, while `networkStall`.
     private var networkRetryTask: Task<Void, Never>?
@@ -697,25 +702,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         endNetworkStall()
         // A failed showing plays nothing: its player goes back now.
         releasePlayer()
-        if cause == .player(.network) {
-            networkRetry = pool.whenNetworkReturns { [weak self] in self?.retryAfterNetwork() }
-        }
         refreshState()
         onFailure?(cause)
-    }
-
-    /// The network came back after a network failure: the showing borrows again, from where it
-    /// failed (rule 6).
-    private func retryAfterNetwork() {
-        networkRetry = nil
-        guard failure == .player(.network), let spec, let url = mediaUsableURL(spec.url) else { return }
-        failure = nil
-        request = (spec.key ?? ownKey, url, spec.key == nil)
-        lostAtMs = failedAtMs
-        failedAtMs = nil
-        VideoEngineDebug.log("showing: network back, trying \(VideoEngineDebug.describe(url)) again")
-        attemptBorrow()
-        refreshState()
     }
 
     private func cancelNetworkRetry() {
@@ -723,9 +711,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         failedAtMs = nil
     }
 
-    /// The video showed its first frame and then failed for the network (rule 11): no failure. The
-    /// player and its last frame stay held, the spinner comes after `stallSpinnerDelay`, and it
-    /// tries again when the network returns and on a growing timer, from `position`.
+    /// The video failed for the network (rule 11), before its first frame or after it: no failure.
+    /// The player and its still or last frame stay held, the spinner comes after `stallSpinnerDelay`,
+    /// and it tries again when the network returns and on a growing timer, from `position`.
     private func holdForNetwork(at position: Int64?) {
         if let position { failedAtMs = position }
         networkStall = true
@@ -788,13 +776,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if failure == .network {
             let time = player.avPlayer.currentTime()
             let playhead: Int64? = time.isNumeric && time.seconds > 0 ? Int64(time.seconds * 1_000) : nil
-            // After its first frame (rule 11) a try that fails before it seeks reads 0: keep the
-            // position the video stopped at.
-            if firstFrameShown, self.failure == nil {
-                holdForNetwork(at: pendingStartMs ?? playhead)
-                return
-            }
-            failedAtMs = playhead
+            // No failure (rule 11). A try that fails before it seeks reads 0: keep the position the
+            // video stopped at.
+            holdForNetwork(at: pendingStartMs ?? playhead)
+            return
         }
         fail(.player(failure))
     }
@@ -990,20 +975,21 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             || player.reasonForWaitingToPlay == .evaluatingBufferingRate
     }
 
-    /// Whether the video, past its first frame, waits for data or the network and means to play
-    /// (rule 11).
+    /// Whether the video waits for data (past its first frame) or for the network (at any time)
+    /// and means to play (rule 11). Before the first frame a wait for data is the still's business.
     private var isStalled: Bool {
-        firstFrameShown && failure == nil && player != nil && !appPaused && (dataStall || (networkStall && wantsPlaying))
+        failure == nil && player != nil && !appPaused && ((firstFrameShown && dataStall) || (networkStall && wantsPlaying))
     }
 
     /// Raises the spinner once a stall has lasted `stallSpinnerDelay`, and takes it down when the
-    /// stall is over (rule 11). Before the first frame the spinner is `spinnerTask`'s.
+    /// stall is over (rule 11). Before the first frame the spinner is `spinnerTask`'s, and with a
+    /// still the stall's alone.
     private func refreshStallSpinner() {
         guard isStalled else {
             stallSpinnerTask?.cancel()
             stallSpinnerTask = nil
-            // Past the first frame the only spinner is the stall's.
-            if firstFrameShown, showSpinner { showSpinner = false }
+            // Past the first frame, or with a still before it, the only spinner is the stall's.
+            if firstFrameShown || spec?.hasStill == true, showSpinner { showSpinner = false }
             return
         }
         guard stallSpinnerTask == nil, !showSpinner else { return }

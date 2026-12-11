@@ -413,11 +413,10 @@ extension EngineTests {
             video.close()
         }
 
-        // Guards the `firstFrameShown` branch in `didFail`, the hold in `holdForNetwork`, the
-        // `!self.networkStall` guard in `watchRate` (a failed item reads as paused, which must not become the
-        // play intent), and the timer in `armNetworkRetry`. The missing file fails as the player reports a
-        // network fault, and the pool gives the next try a new item.
-        @Test("rule 11: a network failure after the first frame holds the video and tries again; before it, it fails", .enabled(if: testkitAvailable, testkitSkipReason))
+        // Guards the hold in `holdForNetwork`, the `!self.networkStall` guard in `watchRate` (a failed item
+        // reads as paused, which must not become the play intent), and the timer in `armNetworkRetry`. The
+        // missing file fails as the player reports a network fault, and the pool gives the next try a new item.
+        @Test("rule 11: a network failure after the first frame holds the video and tries again", .enabled(if: testkitAvailable, testkitSkipReason))
         func networkFailureAfterFirstFrameHolds() async throws {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("showing-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -425,15 +424,12 @@ extension EngineTests {
             let clip = folder.appendingPathComponent("clip.mp4")
             let pool = pool(size: 3)
             let held = VideoShowing(pool: pool, spinnerDelay: 10, stallSpinnerDelay: 0.1, networkRetryDelay: 0.2)
-            let bare = VideoShowing(pool: pool, spinnerDelay: 10)
             var failures: [VideoShowingFailure] = []
             held.onFailure = { failures.append($0) }
 
             held.show(VideoShowingSpec(url: clip.absoluteString, key: "held", hasStill: true))
             held.frameShown()
-            bare.show(VideoShowingSpec(url: clip.absoluteString, key: "bare", hasStill: true))
 
-            #expect(await waitUntilEngine { bare.failure == .player(.network) }, "no first frame: the failure shows")
             let player = try #require(held.player)
             let first = player.avPlayer.currentItem
             #expect(await waitUntilEngine { player.avPlayer.currentItem !== first }, "it tried again, on a new item")
@@ -451,7 +447,38 @@ extension EngineTests {
             #expect(await waitUntilEngine { !held.showSpinner })
             #expect(held.failure == nil && failures.isEmpty)
             held.close()
-            bare.close()
+        }
+
+        // Guards the `.network` branch of `didFail` (no `firstFrameShown` gate), the `networkStall` term of
+        // `isStalled` (no first-frame gate), the `hasStill` lowering in `refreshStallSpinner` and the timer in
+        // `armNetworkRetry`. The pool's path monitor reports no change on the test machine, so only the timer
+        // tries again, as on a bad connection whose path stays satisfied.
+        @Test("rule 11: a network failure before the first frame holds the video on its still with the spinner, and plays when the file appears", .enabled(if: testkitAvailable, testkitSkipReason))
+        func networkFailureBeforeFirstFrameHolds() async throws {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("showing-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let clip = folder.appendingPathComponent("clip.mp4")
+            let pool = pool(size: 2)
+            let video = VideoShowing(pool: pool, spinnerDelay: 10, stallSpinnerDelay: 0.1, networkRetryDelay: 0.2)
+            var failures: [VideoShowingFailure] = []
+            video.onFailure = { failures.append($0) }
+
+            video.show(VideoShowingSpec(url: clip.absoluteString, key: "k", hasStill: true))
+            let player = try #require(video.player)
+            let first = player.avPlayer.currentItem
+
+            #expect(await waitUntilEngine { player.avPlayer.currentItem !== first }, "the timer tried again, on a new item")
+            #expect(video.failure == nil && failures.isEmpty, "no failed box, no failure reported")
+            #expect(!video.firstFrameShown)
+            #expect(video.player === player, "it keeps its player")
+            #expect(await waitUntilEngine { video.showSpinner }, "the spinner shows over the still")
+
+            try FileManager.default.copyItem(at: URL(string: movie)!, to: clip)
+            #expect(await waitUntilEngine(timeout: 10) { player.positionMs > 500 }, "the next try plays")
+            #expect(await waitUntilEngine(timeout: 1) { !video.showSpinner }, "with a still, the spinner goes when it plays")
+            #expect(video.failure == nil && failures.isEmpty)
+            video.close()
         }
 
         // Guards the pool's eviction observer path: a re-point by another holder ends this hold.
