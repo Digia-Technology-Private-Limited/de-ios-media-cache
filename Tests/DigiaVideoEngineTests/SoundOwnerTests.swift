@@ -503,6 +503,27 @@ extension EngineTests {
             video.close()
         }
 
+        // #2 with #3. Fails if: `interruptionBegan` hands the sound back (`pool.sound.forgetDisplaced()`):
+        // another app's music muted the PiP and unmuted the inline video it had silenced, over the music.
+        @Test("another app's audio does not hand the sound back to the video a PiP silenced")
+        func interruptionDoesNotHandTheSoundBack() async throws {
+            let pool = pool()
+            let inline = showing(pool), pip = showing(pool)
+            inline.show(audible("inline"))
+            #expect(await waitUntilEngine { inline.ownsSound })
+            pip.show(audible("pip"))
+            #expect(await waitUntilEngine { pip.ownsSound })
+
+            pip.interruptionBegan()
+
+            #expect(inline.player?.avPlayer.isMuted == true)
+            #expect(!inline.ownsSound)
+            #expect(!pool.sound.hasOwner)
+            pip.close()
+            #expect(inline.player?.avPlayer.isMuted == true, "still silent after the PiP closes")
+            inline.close()
+        }
+
         // #2. Fails if: a level the host or user set after the interruption does not clear
         // `mutedByInterruption`: a surface that showed the mute on its own icon would be unmuted.
         @Test("a video whose host took the interruption's mute stays muted when it ends")

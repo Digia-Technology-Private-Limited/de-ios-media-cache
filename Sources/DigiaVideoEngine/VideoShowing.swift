@@ -798,6 +798,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         let pausedJustNow = playingPausedAt.map { Date().timeIntervalSince($0) < 1 } ?? false
         guard wantsPlaying || pausedJustNow else { return }
         mutedByInterruption = true
+        // Another app's audio plays now: the video this one silenced stays silent rather than sound over it.
+        pool.sound.forgetDisplaced()
         pool.sound.ownWrite { player.setMuted(true) }
         syncSound()
         onMutedByOther?()

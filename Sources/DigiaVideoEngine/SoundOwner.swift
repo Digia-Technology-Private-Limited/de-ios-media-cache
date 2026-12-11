@@ -98,6 +98,12 @@ public final class SoundOwner {
         return true
     }
 
+    /// Another app took the sound: the next `release` frees it instead of handing it back to the
+    /// claimant displaced.
+    func forgetDisplaced() {
+        displaced = nil
+    }
+
     /// `claimant` lets go. Nothing happens unless it is the owner. The claimant it displaced is
     /// offered the sound first, so the sound passes to it without going free.
     public func release(_ claimant: SoundClaimant) {
