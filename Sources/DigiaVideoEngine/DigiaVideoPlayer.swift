@@ -127,8 +127,10 @@ public final class DigiaVideoPlayer {
     /// Checks, once a second, a player waiting on an origin the cache cannot reach
     /// (`checkOfflineWait`).
     private var offlineWait: Task<Void, Never>?
-    /// The current item was failed for an unreachable origin: told once.
-    private var offlineFailed = false
+    /// The current item was failed for an unreachable origin: told once. A try that fails on it
+    /// again leaves AVPlayer waiting for its bytes for good, so the pool gives the next borrow a
+    /// new item (`VideoPlayerPool.hasFailed`).
+    private(set) var offlineFailed = false
     /// The player was given another item since the last `takeReopened()`.
     private var reopened = false
     private var released = false

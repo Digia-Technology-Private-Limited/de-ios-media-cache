@@ -635,9 +635,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
         player.replaceCurrentItem(with: item)
     }
 
+    /// Whether the player's item cannot recover: it failed, or the player told it failed for an
+    /// unreachable origin (`DigiaVideoPlayer.offlineFailed`). A borrow replaces it.
     @MainActor
     private static func hasFailed(_ player: DigiaVideoPlayer) -> Bool {
-        player.avPlayer.currentItem?.status == .failed
+        player.avPlayer.currentItem?.status == .failed || player.offlineFailed
     }
 
     /// Whether the player is at the end of its item (within `finishedWithin`).
