@@ -15,8 +15,8 @@ import Foundation
 /// - The sound has no owner: the remembered setting is put back, but only while the session is still
 ///   what Digia set. If the host changed it meanwhile, it is left as the host has it.
 ///
-/// An interruption (another app, a call) pauses the `AVPlayer`, which ends its showing's
-/// ownership, which comes back here. Every session call is best effort: a failure changes nothing
+/// An interruption (another app, a call) pauses the `AVPlayer`; its showing mutes it, lets the
+/// sound go (which comes back here, so the session mixes again) and plays it on muted (#2). Every session call is best effort: a failure changes nothing
 /// else. Main thread only.
 @MainActor
 final class SoundSession {
