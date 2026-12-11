@@ -219,6 +219,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             existing.seq = seq
             existing.holds.append(priority)
             holders[key] = existing
+            VideoEngineDebug.log("pool borrow key=\(key) rank=\(priority) held player\(repointed ? " repointed to \(VideoEngineDebug.describe(url))" : "") holds=\(existing.holds.count)")
             if repointed { notifyEvicted(key) }
             return existing.player
         }
@@ -240,10 +241,12 @@ public final class VideoPlayerPool: @unchecked Sendable {
             }
             // Otherwise the same key and URL: it resumes where it was (N2).
             holders[key] = Holder(url: url, player: reused.player, seq: seq, holds: [priority], resumeMs: resumeMs, keptMs: evictedMs)
+            VideoEngineDebug.log("pool borrow key=\(key) rank=\(priority) reused free player of \(reused.key) url=\(VideoEngineDebug.describe(url))")
             return reused.player
         }
         let player = makePlayer(makeItem(url))
         holders[key] = Holder(url: url, player: player, seq: seq, holds: [priority], keptMs: evictedMs)
+        VideoEngineDebug.log("pool borrow key=\(key) rank=\(priority) new player url=\(VideoEngineDebug.describe(url)) live=\(livePlayerCount)")
         return player
     }
 
@@ -269,6 +272,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         free.append(FreePlayer(
             player: player, key: key, url: holder.url, finished: Self.isFinished(player.avPlayer),
             parkedAt: parked ? now : nil, freedAt: now))
+        VideoEngineDebug.log("pool giveBack key=\(key) \(parked ? "parked (over size)" : "kept idle") live=\(livePlayerCount)")
         scheduleTrim(after: Self.parkSeconds)
     }
 
@@ -281,9 +285,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
     public func replaceForDecoderBusy(key: String, priority: PoolPriority, replace: Bool = true) -> DigiaVideoPlayer? {
         let victim = replace && holders[key] != nil ? decoderBusyVictim(for: key, priority: priority) : nil
         reportDecoderBusy(replaced: victim != nil)
+        if victim == nil { VideoEngineDebug.log("pool decoder busy: key=\(key) shows its still (nothing to take)") }
         guard let victim, let taken = holders.removeValue(forKey: victim), var holder = holders[key] else { return nil }
         take(taken, of: victim)
         log("Video player taken for a decoder-busy video (key=\(key), from=\(victim))")
+        VideoEngineDebug.log("pool decoder busy: key=\(key) took the player of \(victim)")
         replaceItem(of: holder.player.avPlayer, with: makeItem(holder.url))
         seq &+= 1
         holder.seq = seq
@@ -327,6 +333,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         guard let holder = holders[key], holder.player === player else { return }
         holders[key] = nil
         destroy(player)
+        VideoEngineDebug.log("pool discard key=\(key)")
     }
 
     /// Calls `handler` if `key`'s player is evicted while the observer is registered.
@@ -360,6 +367,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
             $0.key != current && !$0.value.holds.isEmpty && $0.value.holds.allSatisfy(\.isStage1)
         }
         for key in offScreenPages.keys { evict(key: key) }
+        VideoEngineDebug.log("pool memory pressure: destroyed \(idle.count) free, evicted \(offScreenPages.count) off-screen story pages")
     }
 
     /// The app entered the background: every free player lets go of its item, keeping its playhead
@@ -371,6 +379,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     @MainActor
     public func onBackground() {
         for index in free.indices { letGoOfItem(at: index) }
+        VideoEngineDebug.log("pool background: \(free.count) free players let go of their items")
     }
 
     /// Destroys parked players while the pool is over its size, oldest first, once each has been
@@ -389,7 +398,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
                 nextIn = Self.parkSeconds - (now - since)
                 break
             }
-            destroy(free.remove(at: oldest).player)
+            let destroyed = free.remove(at: oldest)
+            destroy(destroyed.player)
+            VideoEngineDebug.log("pool trim: destroyed parked player of \(destroyed.key)")
         }
         for index in free.indices {
             guard free[index].player.avPlayer.currentItem != nil else { continue }
@@ -399,6 +410,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
                 continue
             }
             letGoOfItem(at: index)
+            VideoEngineDebug.log("pool trim: idle player of \(free[index].key) let go of its item (idle stop)")
         }
         if let nextIn { scheduleTrim(after: nextIn) }
     }
@@ -413,6 +425,51 @@ public final class VideoPlayerPool: @unchecked Sendable {
         free.removeAll()
         evictedResume.removeAll()
         sound.releaseAll()
+        VideoEngineDebug.log("pool release: every player destroyed")
+    }
+
+    // MARK: - Debug
+
+    /// The pool as it is now, for a debug screen. Main thread.
+    @MainActor
+    public func debugSnapshot() -> VideoPoolDebugSnapshot {
+        let ownerPlayer = sound.currentOwner.flatMap(VideoShowing.debugPlayer(of:))
+        var players: [VideoPoolDebugSnapshot.Player] = []
+        func row(_ key: String, _ url: URL, _ player: DigiaVideoPlayer, _ ranks: [PoolPriority],
+                 _ state: VideoPoolDebugSnapshot.Player.State) -> VideoPoolDebugSnapshot.Player {
+            VideoPoolDebugSnapshot.Player(
+                index: players.count, key: key, url: url.absoluteString,
+                ranks: ranks.sorted().map { "\($0)" }, state: state,
+                playing: player.avPlayer.currentItem != nil && player.isPlaying,
+                muted: player.avPlayer.isMuted, positionMs: player.positionMs, durationMs: player.durationMs,
+                ownsSound: ownerPlayer != nil && ownerPlayer === player)
+        }
+        for (key, holder) in holders.sorted(by: { $0.value.seq > $1.value.seq }) {
+            players.append(row(key, holder.url, holder.player, holder.holds, .held))
+        }
+        for entry in free.reversed() {
+            let state: VideoPoolDebugSnapshot.Player.State =
+                entry.player.avPlayer.currentItem == nil ? .idleStopped : (entry.parkedAt != nil ? .parked : .idle)
+            players.append(row(entry.key, entry.url, entry.player, [], state))
+        }
+        let ownerInPool = ownerPlayer.map { owner in
+            holders.values.contains { $0.player === owner } || free.contains { $0.player === owner }
+        } ?? true
+        return VideoPoolDebugSnapshot(
+            maxPlayers: maxPlayers, players: players,
+            soundReason: sound.heldReason.map { "\($0)" }, soundOwnerOutsidePool: !ownerInPool)
+    }
+
+    /// Takes back every player: held ones are evicted (their surfaces are told and show their
+    /// still), free ones destroyed. A debug action; the SDK itself never evicts everything.
+    @MainActor
+    public func debugEvictAll() {
+        let idle = free
+        free.removeAll()
+        idle.forEach { destroy($0.player) }
+        let held = Array(holders.keys)
+        for key in held { evict(key: key) }
+        VideoEngineDebug.log("pool debug evict all: \(held.count) held, \(idle.count) free")
     }
 
     deinit {
@@ -456,6 +513,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     func networkReturned() {
         let handlers = networkReturnHandlers
         networkReturnHandlers.removeAll()
+        VideoEngineDebug.log("pool network returned: \(handlers.count) failed videos try again")
         handlers.values.forEach { $0() }
     }
 

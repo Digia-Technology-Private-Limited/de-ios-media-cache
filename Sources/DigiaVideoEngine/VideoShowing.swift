@@ -255,6 +255,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         func soundReturned() -> Bool { showing?.soundReturned() ?? false }
     }
 
+    /// The player of the showing behind a sound claim, for `VideoPlayerPool.debugSnapshot`.
+    static func debugPlayer(of claimant: SoundClaimant) -> DigiaVideoPlayer? {
+        (claimant as? SoundClaim)?.showing?.player
+    }
+
     public init(
         pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay,
         stallSpinnerDelay: TimeInterval = VideoShowing.defaultStallSpinnerDelay,
@@ -553,6 +558,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         noVideoTrack = true
         spinnerTask?.cancel()
         showSpinner = false
+        VideoEngineDebug.log("showing: item has no video track, the still stays")
     }
 
     /// Counts how far the ready item plays with no first frame; at `firstFrameTimeout` seconds an
@@ -573,6 +579,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 last = now
                 guard played >= limit else { continue }
                 guard item.tracks.contains(where: { $0.isEnabled && $0.assetTrack?.mediaType == .video }) else { return }
+                VideoEngineDebug.log("showing: \(String(format: "%.1f", played)) s played with no first frame, failed as decode")
                 self.fail(.player(.decode))
                 return
             }
@@ -706,6 +713,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         request = (spec.key ?? ownKey, url, spec.key == nil)
         lostAtMs = failedAtMs
         failedAtMs = nil
+        VideoEngineDebug.log("showing: network back, trying \(VideoEngineDebug.describe(url)) again")
         attemptBorrow()
         refreshState()
     }
