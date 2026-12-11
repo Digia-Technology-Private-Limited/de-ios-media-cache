@@ -246,9 +246,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The engine muted this audible player because another video took or refused it the sound;
     /// cleared once the user or the host sets a level, so only the engine's own mute is undone.
     private var silencedByOther = false
-    /// Muted because another app's audio interrupted the session (#2); its sound comes back when
-    /// the interruption ends with resume, unless the user or the host set a level since.
-    private var mutedByInterruption = false
     /// When the player last went from playing to paused while this showing wanted it playing: the
     /// system's pause for an interruption can reach `watchRate` before the interruption does.
     private var playingPausedAt: Date?
@@ -313,7 +310,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         var soundTurnedOn = false
         if old.volume != spec.volume || old.muted != spec.muted {
             silencedByOther = false
-            mutedByInterruption = false
             writeLevel(of: player, volume: spec.volume, muted: spec.muted)
             soundTurnedOn = (old.muted && !spec.muted) || (old.volume <= 0 && spec.volume > 0)
         }
@@ -506,7 +502,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         let leaving = player
         releaseSound(handingOver: true)
         silencedByOther = false
-        mutedByInterruption = false
         playingPausedAt = nil
         forgetPlayState()
         leaving?.remove(observer: self)
@@ -815,7 +810,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public func videoPlayer(_ player: DigiaVideoPlayer, levelChangedVolume volume: Float, muted: Bool) {
         guard player === self.player, !pool.sound.isOwnWrite else { return }
         silencedByOther = false
-        mutedByInterruption = false
         syncSound(userAction: true)
     }
 
@@ -918,7 +912,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         guard let player, failure == nil, !appPaused, player.isAudible, player.hasAudioTrack else { return }
         let pausedJustNow = playingPausedAt.map { Date().timeIntervalSince($0) < 1 } ?? false
         guard wantsPlaying || pausedJustNow else { return }
-        mutedByInterruption = true
         // Another app's audio plays now: the video this one silenced stays silent rather than sound over it.
         pool.sound.forgetDisplaced()
         pool.sound.ownWrite { player.setMuted(true) }
@@ -927,15 +920,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         applyPlaying(true, byUser: false)
     }
 
-    /// The interruption ended. With resume (a call ended, the other app let go), a video this
-    /// showing muted for it gets its sound back, unless a level was set since. Internal for a test.
-    func interruptionEnded(shouldResume: Bool) {
-        guard mutedByInterruption else { return }
-        mutedByInterruption = false
-        guard shouldResume, let player, failure == nil else { return }
-        pool.sound.ownWrite { player.setMuted(false) }
-        syncSound()
-    }
+    /// The interruption ended, with or without resume (AV-04, Scenario 1): nothing changes. The
+    /// video stays muted and playing, the session stays ambient, and the view's mute icon, set by
+    /// `onMutedByOther` when it began, stays true; only the user's unmute takes the sound back.
+    /// Internal for a test.
+    func interruptionEnded(shouldResume: Bool) {}
 
     /// Another claimant took the sound: this showing's player goes quiet, unless the new owner holds
     /// this very player (a story's next page, a replay, a rail card's handover): the sound goes on
