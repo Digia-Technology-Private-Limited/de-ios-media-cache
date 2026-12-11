@@ -381,6 +381,11 @@ extension EngineTests {
             VideoShowingSpec(url: movie, key: key, priority: priority, muted: false, volume: 0.01)
         }
 
+        private func waitForPlayer(_ video: VideoShowing) async -> DigiaVideoPlayer? {
+            _ = await waitUntilEngine { video.player != nil }
+            return video.player
+        }
+
         private func showing(_ pool: VideoPlayerPool) -> VideoShowing {
             VideoShowing(pool: pool, spinnerDelay: 10)
         }
@@ -504,6 +509,59 @@ extension EngineTests {
             #expect(!pool.sound.hasOwner, "the session stays ambient")
             #expect(player.avPlayer.timeControlStatus != .paused, "still playing")
             #expect(told == 1)
+            video.close()
+        }
+
+        // AV-05. Fails if: `interruptionBegan` returns early for a muted player, so the system's pause
+        // freezes it (`wantsPlaying` drops), or it reports a mute or claims the sound for it.
+        @Test("a muted playing video interrupted under the host's .playback plays on, muted and silent")
+        func mutedVideoPlaysOnThroughInterruption() async throws {
+            let pool = pool()
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+            video.show(VideoShowingSpec(url: movie, key: "m", muted: true, volume: 0.01))
+            let player = try #require(await waitForPlayer(video))
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused })
+            player.avPlayer.pause()  // the system's pause on interruption
+
+            video.interruptionBegan()
+
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused }, "it plays on")
+            #expect(video.wantsPlaying)
+            #expect(player.avPlayer.isMuted)
+            #expect(told == 0)
+            #expect(!video.ownsSound)
+            #expect(!pool.sound.hasOwner)
+
+            video.interruptionEnded(shouldResume: true)
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            #expect(player.avPlayer.isMuted, "the end does not unmute it")
+            #expect(player.avPlayer.timeControlStatus != .paused, "still playing")
+            #expect(video.wantsPlaying)
+            #expect(told == 0)
+            #expect(!pool.sound.hasOwner)
+            video.close()
+        }
+
+        // AV-05. Fails if: `interruptionBegan` resumes a muted video the user had paused.
+        @Test("a muted video the user paused stays paused when an interruption begins")
+        func userPausedMutedVideoStaysPaused() async throws {
+            let pool = pool()
+            let video = showing(pool)
+            video.show(VideoShowingSpec(url: movie, key: "m", muted: true, volume: 0.01))
+            let player = try #require(await waitForPlayer(video))
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused })
+            video.userPause()
+            try await Task.sleep(nanoseconds: 1_200_000_000)
+
+            video.interruptionBegan()
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            #expect(!video.wantsPlaying)
+            #expect(player.avPlayer.timeControlStatus == .paused)
+            #expect(player.avPlayer.isMuted)
             video.close()
         }
 
