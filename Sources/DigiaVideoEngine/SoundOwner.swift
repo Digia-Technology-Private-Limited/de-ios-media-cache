@@ -6,6 +6,15 @@ public protocol SoundClaimant: AnyObject {
     /// `newOwner` took the sound. Called after the new owner is set, so asking `SoundOwner` from
     /// inside it already sees the new owner.
     func soundTaken(by newOwner: SoundClaimant)
+
+    /// The owner that took the sound from this claimant, or was refused to it, let go. True when this
+    /// claimant makes sound again and so owns it; it is already the owner while asked. It must not
+    /// claim from inside. The default declines.
+    func soundReturned() -> Bool
+}
+
+public extension SoundClaimant {
+    func soundReturned() -> Bool { false }
 }
 
 /// Which Digia video makes sound: at most one at a time (`VideoPlayerPool.sound`). A video that
@@ -16,6 +25,10 @@ public protocol SoundClaimant: AnyObject {
 /// - A claim for `.authored` (a mount, autoplay, a resume) takes it only from an `.authored` owner,
 ///   so a video that starts by itself never silences the one the user just turned on. It is refused
 ///   instead, and the claimant stays muted.
+///
+/// When the owner lets go, the sound goes back to the claimant it last took it from or refused, if
+/// that one still wants it (`soundReturned`): a PiP that took an inline video's sound gives it back
+/// when it closes.
 ///
 /// The owner is held until it calls `release`, so a claimant must release when it stops being
 /// audible or lets go of its player. It is held weakly: a claimant that is gone counts as no owner,
@@ -32,6 +45,10 @@ public final class SoundOwner {
 
     private weak var owner: SoundClaimant?
     private var reason: Reason = .authored
+    /// The claimant the owner last took the sound from or was refused to, and why it held or
+    /// asked: offered the sound back when the owner lets go.
+    private weak var displaced: SoundClaimant?
+    private var displacedReason: Reason = .authored
     /// `onOwnerChanged(true)` was sent and `false` was not yet: a weak owner that is gone says
     /// nothing by itself.
     private var announced = false
@@ -59,6 +76,7 @@ public final class SoundOwner {
             if reason == .user { self.reason = .user }
             return true
         }
+        if displaced === claimant { displaced = nil }
         guard let previous = owner else {
             owner = claimant
             self.reason = reason
@@ -66,7 +84,13 @@ public final class SoundOwner {
             onOwnerChanged?(true)
             return true
         }
-        if self.reason == .user, reason == .authored { return false }
+        if self.reason == .user, reason == .authored {
+            displaced = claimant
+            displacedReason = reason
+            return false
+        }
+        displaced = previous
+        displacedReason = self.reason
         // The new owner first: the previous one's reaction may ask who owns the sound.
         owner = claimant
         self.reason = reason
@@ -74,9 +98,19 @@ public final class SoundOwner {
         return true
     }
 
-    /// `claimant` lets go. Nothing happens unless it is the owner.
+    /// `claimant` lets go. Nothing happens unless it is the owner. The claimant it displaced is
+    /// offered the sound first, so the sound passes to it without going free.
     public func release(_ claimant: SoundClaimant) {
-        guard owner === claimant else { return }
+        guard owner === claimant else {
+            if displaced === claimant { displaced = nil }
+            return
+        }
+        if let back = displaced, back !== claimant {
+            displaced = nil
+            owner = back
+            reason = displacedReason
+            if back.soundReturned() { return }
+        }
         owner = nil
         announced = false
         onOwnerChanged?(false)
@@ -85,6 +119,7 @@ public final class SoundOwner {
     /// The pool is torn down: nobody owns the sound any more, whoever held it.
     func releaseAll() {
         owner = nil
+        displaced = nil
         dropGoneOwner()
     }
 
