@@ -557,6 +557,50 @@ extension EngineTests {
             video.close()
         }
 
+        // Guards the `firstFrameShown` branch of `didFail` in `VideoShowing` and the pool handler of
+        // `armNetworkRetry`: the same offline head as above, but the view drew the first frame, so the
+        // network failure is no failure. The video keeps its player and shows the spinner, and the
+        // network's return resumes it where it stopped. The timer is set far off, so only the return can.
+        @Test("offline after its first frame, a video holds with the spinner, and the network's return resumes it")
+        func offlineAfterFirstFrameHoldsThenResumes() async throws {
+            let rig = try await DeviceRig.make()
+            defer { rig.end() }
+            let pool = rig.pool(maxPlayers: 2)
+            defer { pool.release() }
+            let url = rig.movieURL()
+            #expect(await rig.warm(url, bytes: 160_000) == 160_000)
+            rig.drop(url)
+            let video = VideoShowing(pool: pool, spinnerDelay: 10, stallSpinnerDelay: 0.3, networkRetryDelay: 600)
+            var failures: [VideoShowingFailure] = []
+            video.onFailure = { failures.append($0) }
+
+            video.show(VideoShowingSpec(url: url.absoluteString, key: "a", muted: true, hasStill: true))
+            let player = try #require(video.player)
+            let log = EventLog(player)
+            #expect(await waitForPlayback(timeout: 20) { player.positionMs > 500 })
+            video.frameShown()
+
+            #expect(await waitForPlayback(timeout: 20) { log.failures == [.network] }, "the player reported the network fault")
+            #expect(failures.isEmpty && video.failure == nil, "and the showing shows no failure")
+            #expect(video.player === player)
+            #expect(await waitForPlayback { video.showSpinner })
+            let stoppedAt = player.positionMs
+            #expect(stoppedAt > 1_000, "the cached head played")
+
+            rig.restore(url)
+            pool.networkReturned()
+
+            var lowest = Int64.max
+            #expect(await waitForPlayback(timeout: 20) {
+                lowest = min(lowest, player.positionMs)
+                return player.positionMs > 7_000
+            }, "plays on past the head")
+            #expect(lowest >= stoppedAt - 500, "from where it stopped, not from the start")
+            #expect(await waitForPlayback { !video.showSpinner })
+            #expect(failures.isEmpty && video.failure == nil)
+            video.close()
+        }
+
         // CA-14. Guards `rangesServed`, `runsToEnd` and the no-range join in `fetchRemote`: an origin
         // that ignores Range but sends its length plays a file whose index (moov) is at its end, so
         // AVPlayer asks for bytes far ahead of the running download. Those wait for the one download

@@ -95,7 +95,8 @@ public enum VideoShowingState: Equatable {
 ///    a plain remount follows; a story page always restarts. The player starts once the seek lands.
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL. A network failure
 ///    tries again when the device's network comes back, from where it failed (a story page from its
-///    start); a cached head plays offline before that failure comes (the range cache).
+///    start); a cached head plays offline before that failure comes (the range cache). A video
+///    that already showed its first frame does not fail for the network (rule 11).
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still, and never for
@@ -118,6 +119,17 @@ public enum VideoShowingState: Equatable {
 ///    replay, a rail card's handover) nothing is muted: the sound goes on there. A showing that
 ///    gives its player up while another showing of it still plays it audibly hands the sound to
 ///    that one.
+/// 11. A video that showed its first frame and then waits for data (`timeControlStatus` waiting
+///    to play to minimize stalls, or for the network, below) for `stallSpinnerDelay` shows
+///    `showSpinner` over its last frame, also with a still. It goes when the video plays again, is
+///    paused or the app is inactive, fails, closes or opens another URL. A network failure after
+///    the first frame is no failure: no `failure`, no `onFailure`, no failed box. The showing
+///    keeps its player and the last frame, waits, and tries again when the device's network comes
+///    back, and every `networkRetryDelay` seconds meanwhile (doubling, up to 30 s),
+///    since a bad connection or a server fault leaves the network's path up and nothing to hear.
+///    Each try gives the hold back and borrows again, from where it stopped; the wait ends when
+///    the video plays. HTTP and decode failures, and a network failure before the first frame,
+///    fail as before.
 ///
 /// Main actor only.
 @MainActor
@@ -148,10 +160,19 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public static let defaultFirstFrameTimeout: TimeInterval = 3
     /// How long an owner may wait for data before it gives the sound back (rule 10).
     public static let defaultStallReleaseDelay: TimeInterval = 3
+    /// How long a video that showed its first frame waits for data before the spinner shows over it
+    /// (rule 11).
+    public static let defaultStallSpinnerDelay: TimeInterval = 1
+    /// How long a video held for a network failure waits for its first new try; each next wait
+    /// doubles, up to 30 s (rule 11).
+    public static let defaultNetworkRetryDelay: TimeInterval = 5
+    private static let maxNetworkRetryDelay: TimeInterval = 30
 
     private let pool: VideoPlayerPool
     private let spinnerDelay: TimeInterval
     private let stallReleaseDelay: TimeInterval
+    private let stallSpinnerDelay: TimeInterval
+    private let networkRetryDelay: TimeInterval
     private let firstFrameTimeout: TimeInterval
     private var spec: VideoShowingSpec?
     private var request: (key: String, url: URL, own: Bool)?
@@ -185,6 +206,17 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private var failedAtMs: Int64?
     /// The pool's `whenNetworkReturns` token while a network failure waits to try again.
     private var networkRetry: UUID?
+    /// The video showed its first frame and then failed for the network: it keeps its player and
+    /// last frame and tries again (rule 11). Until it plays again, or fails, closes or gives up.
+    private var networkStall = false
+    /// Tries again every `networkRetryDelay`, growing, while `networkStall`.
+    private var networkRetryTask: Task<Void, Never>?
+    /// How many tries a `networkStall` has scheduled; sets the next wait.
+    private var networkRetries = 0
+    /// The player is waiting for data (`timeControlChanged`), not for the network failure above.
+    private var dataStall = false
+    /// Waits `stallSpinnerDelay` of a stall before the spinner shows (rule 11).
+    private var stallSpinnerTask: Task<Void, Never>?
     /// A start seek waits for the item to be ready, or is on its way: the player starts once it
     /// lands, so it never plays on from where the pool left it, nor from 0.
     private var seekPending = false
@@ -225,11 +257,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     public init(
         pool: VideoPlayerPool, spinnerDelay: TimeInterval = VideoShowing.defaultSpinnerDelay,
+        stallSpinnerDelay: TimeInterval = VideoShowing.defaultStallSpinnerDelay,
+        networkRetryDelay: TimeInterval = VideoShowing.defaultNetworkRetryDelay,
         stallReleaseDelay: TimeInterval = VideoShowing.defaultStallReleaseDelay,
         firstFrameTimeout: TimeInterval = VideoShowing.defaultFirstFrameTimeout
     ) {
         self.pool = pool
         self.spinnerDelay = spinnerDelay
+        self.stallSpinnerDelay = stallSpinnerDelay
+        self.networkRetryDelay = networkRetryDelay
         self.stallReleaseDelay = stallReleaseDelay
         self.firstFrameTimeout = firstFrameTimeout
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -279,6 +315,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         firstFrameShown = true
         showSpinner = false
         spinnerTask?.cancel()
+        refreshStallSpinner()
         onFirstFrame?()
         onReady?(player)
     }
@@ -303,6 +340,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if !playing { userPlayed = false } else if byUser { userPlayed = true }
         defer {
             refreshState()
+            refreshStallSpinner()
             syncSound(userAction: byUser && playing)
         }
         // A still asked to play is shown again: it borrows (rule 4).
@@ -328,6 +366,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             appPaused = true
             resumeWhenActive = wantsPlaying && player != nil
             player?.pause()
+            refreshStallSpinner()
             syncSound()
         } else {
             guard appPaused else { return }
@@ -388,7 +427,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func attemptBorrow() {
         guard let spec, let request, lease == nil, player == nil else { return }
-        defer { refreshState() }
+        defer {
+            refreshState()
+            refreshStallSpinner()
+        }
         let player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
         lostPlayer = false
         let eviction = pool.observeEviction(of: request.key) { [weak self] in self?.evicted() }
@@ -410,6 +452,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         }
         if let item = player.avPlayer.currentItem { watch(item) }
         watchRate(of: player.avPlayer)
+        dataStall = Self.isWaitingForData(player.avPlayer)
         self.player = player
         seekToStartIfReady()
         setPlaying(wantsPlaying)
@@ -547,8 +590,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             Task { @MainActor in
                 guard let self, self.player?.avPlayer === player else { return }
                 self.refreshState()
-                self.timeControlChanged(stalled: player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-                guard self.failure == nil, !self.seekPending, !self.appPaused,
+                self.timeControlChanged(
+                    stalled: player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                    stalledForData: Self.isWaitingForData(player))
+                // It plays again: the network wait of rule 11 is over.
+                if self.networkStall, player.timeControlStatus == .playing { self.cancelNetworkRetry() }
+                // A failed item reads as paused, which is not the user's pause.
+                guard self.failure == nil, !self.networkStall, !self.seekPending, !self.appPaused,
                       self.spec?.priority.isStage1 == false else { return }
                 let playing = player.timeControlStatus != .paused
                 if !playing, VideoPlayerPool.isFinished(player) { return }
@@ -563,6 +611,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         rateObserver = nil
         spinnerTask?.cancel()
         spinnerTask = nil
+        stallSpinnerTask?.cancel()
+        stallSpinnerTask = nil
         firstFrameWatch?.cancel()
         firstFrameWatch = nil
         statusObserver?.invalidate()
@@ -574,6 +624,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The pool took the player back, or re-pointed it for another holder: the still shows again,
     /// and the showing borrows again only when shown again (rule 4).
     private func evicted() {
+        cancelNetworkRetry()
         releaseSound()
         forgetPlayState()
         player?.remove(observer: self)
@@ -621,6 +672,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             }
         }
         if !reported { pool.reportDecoderBusy(replaced: false) }
+        cancelNetworkRetry()
         releaseLease()
         lostAtMs = resumeAt
         firstFrameShown = false
@@ -635,6 +687,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         failure = cause
         showSpinner = false
         spinnerTask?.cancel()
+        endNetworkStall()
         // A failed showing plays nothing: its player goes back now.
         releasePlayer()
         if cause == .player(.network) {
@@ -658,9 +711,62 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     private func cancelNetworkRetry() {
+        endNetworkStall()
+        failedAtMs = nil
+    }
+
+    /// The video showed its first frame and then failed for the network (rule 11): no failure. The
+    /// player and its last frame stay held, the spinner comes after `stallSpinnerDelay`, and it
+    /// tries again when the network returns and on a growing timer, from `position`.
+    private func holdForNetwork(at position: Int64?) {
+        if let position { failedAtMs = position }
+        networkStall = true
+        armNetworkRetry()
+        refreshStallSpinner()
+    }
+
+    /// Makes sure the next try is awaited: the network's return, and the timer.
+    private func armNetworkRetry() {
+        if networkRetry == nil {
+            networkRetry = pool.whenNetworkReturns { [weak self] in
+                self?.networkRetry = nil
+                self?.retryNetworkStall()
+            }
+        }
+        guard networkRetryTask == nil else { return }
+        let wait = min(networkRetryDelay * Double(1 << min(networkRetries, 8)), max(Self.maxNetworkRetryDelay, networkRetryDelay))
+        networkRetries += 1
+        networkRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.networkRetryTask = nil
+            self.retryNetworkStall()
+        }
+    }
+
+    /// A held network wait tries again: the hold goes back and is borrowed again, so a failed item
+    /// is replaced by the pool and the new one starts where the video stopped. The wait goes on
+    /// (`armNetworkRetry`) until the video plays.
+    private func retryNetworkStall() {
+        guard networkStall, spec != nil, request != nil else { return }
+        networkRetryTask?.cancel()
+        networkRetryTask = nil
+        let position = failedAtMs
+        releaseLease()
+        lostAtMs = position
+        attemptBorrow()
+        armNetworkRetry()
+    }
+
+    /// The network wait of rule 11 is over: the video plays, failed otherwise, or was given up.
+    private func endNetworkStall() {
+        networkStall = false
+        networkRetries = 0
+        networkRetryTask?.cancel()
+        networkRetryTask = nil
         if let networkRetry { pool.cancelNetworkReturn(networkRetry) }
         networkRetry = nil
-        failedAtMs = nil
+        refreshStallSpinner()
     }
 
     // MARK: - DigiaVideoPlayerObserver
@@ -673,7 +779,14 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         }
         if failure == .network {
             let time = player.avPlayer.currentTime()
-            failedAtMs = time.isNumeric && time.seconds > 0 ? Int64(time.seconds * 1_000) : nil
+            let playhead: Int64? = time.isNumeric && time.seconds > 0 ? Int64(time.seconds * 1_000) : nil
+            // After its first frame (rule 11) a try that fails before it seeks reads 0: keep the
+            // position the video stopped at.
+            if firstFrameShown, self.failure == nil {
+                holdForNetwork(at: pendingStartMs ?? playhead)
+                return
+            }
+            failedAtMs = playhead
         }
         fail(.player(failure))
     }
@@ -688,7 +801,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// frame (rule 9).
     public func videoPlayer(_ player: DigiaVideoPlayer, didResetTo url: URL?) {
         guard player === self.player, failure == nil, let item = player.avPlayer.currentItem else { return }
+        // The spinner showing now is the stall's (rule 11): the still shows until the new frame.
+        if firstFrameShown, showSpinner { showSpinner = false }
         firstFrameShown = false
+        refreshStallSpinner()
         watch(item)
     }
 
@@ -826,9 +942,13 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         onMutedByOther?()
     }
 
-    /// The player's `timeControlStatus` changed (`stalled`: it is waiting for data). Internal for a
-    /// test. A stall that lasts `stallReleaseDelay` gives the sound back; a shorter one keeps it.
-    func timeControlChanged(stalled: Bool) {
+    /// The player's `timeControlStatus` changed (`stalled`: it is waiting to play; `stalledForData`:
+    /// that wait is for data, which `stalled` stands for when not given). Internal for a test. A
+    /// stall that lasts `stallReleaseDelay` gives the sound back; a shorter one keeps it. One that
+    /// lasts `stallSpinnerDelay` shows the spinner (rule 11).
+    func timeControlChanged(stalled: Bool, stalledForData: Bool? = nil) {
+        dataStall = stalledForData ?? stalled
+        refreshStallSpinner()
         stallTask?.cancel()
         stallTask = nil
         if let reason = stallReleasedReason, !stalled {
@@ -854,10 +974,45 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         releaseSound()
     }
 
+    /// Whether `player` waits for data it does not have, not for something else (no item, an
+    /// interstitial, coordinated playback).
+    private static func isWaitingForData(_ player: AVPlayer) -> Bool {
+        guard player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return false }
+        return player.reasonForWaitingToPlay == .toMinimizeStalls
+            || player.reasonForWaitingToPlay == .evaluatingBufferingRate
+    }
+
+    /// Whether the video, past its first frame, waits for data or the network and means to play
+    /// (rule 11).
+    private var isStalled: Bool {
+        firstFrameShown && failure == nil && player != nil && !appPaused && (dataStall || (networkStall && wantsPlaying))
+    }
+
+    /// Raises the spinner once a stall has lasted `stallSpinnerDelay`, and takes it down when the
+    /// stall is over (rule 11). Before the first frame the spinner is `spinnerTask`'s.
+    private func refreshStallSpinner() {
+        guard isStalled else {
+            stallSpinnerTask?.cancel()
+            stallSpinnerTask = nil
+            // Past the first frame the only spinner is the stall's.
+            if firstFrameShown, showSpinner { showSpinner = false }
+            return
+        }
+        guard stallSpinnerTask == nil, !showSpinner else { return }
+        let delay = stallSpinnerDelay
+        stallSpinnerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.stallSpinnerTask = nil
+            if self.isStalled { self.showSpinner = true }
+        }
+    }
+
     /// The player is let go: no stall or user play carries over to the next one.
     private func forgetPlayState() {
         stallTask?.cancel()
         stallTask = nil
+        dataStall = false
         stallReleasedReason = nil
         userPlayed = false
     }

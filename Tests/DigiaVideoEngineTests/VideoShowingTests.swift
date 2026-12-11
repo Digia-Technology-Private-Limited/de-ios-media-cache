@@ -378,6 +378,82 @@ extension EngineTests {
             withStill.close()
         }
 
+        // Guards `isStalled` (the first-frame gate), the `stallSpinnerDelay` wait in `refreshStallSpinner`
+        // and its lowering. A paused player makes no status changes of its own, so the stall is the test's.
+        @Test("rule 11: a wait for data shows the spinner after the delay, only past the first frame, also with a still", .enabled(if: testkitAvailable, testkitSkipReason))
+        func stallSpinnerPastFirstFrame() async throws {
+            let pool = pool(size: 2)
+            let video = VideoShowing(pool: pool, spinnerDelay: 10, stallSpinnerDelay: 0.5)
+            video.show(VideoShowingSpec(url: movie, key: "a", autoplay: false, hasStill: true))
+            // The real player reports its own status as the item becomes ready, which would end the
+            // test's waits: let that pass first.
+            let player = try #require(video.player)
+            #expect(await waitUntilEngine { player.avPlayer.currentItem?.status == .readyToPlay })
+            try await Task.sleep(nanoseconds: 300_000_000)
+
+            // Before the first frame a wait is the still's business: no spinner, however long.
+            video.timeControlChanged(stalled: true)
+            try await Task.sleep(nanoseconds: 700_000_000)
+            #expect(!video.showSpinner)
+            video.timeControlChanged(stalled: false)
+
+            video.frameShown()
+            video.timeControlChanged(stalled: true)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            #expect(!video.showSpinner, "a short wait shows nothing")
+            #expect(await waitUntilEngine(timeout: 3) { video.showSpinner }, "a wait of the delay shows it")
+            video.timeControlChanged(stalled: false)
+            #expect(!video.showSpinner, "it goes when the video plays again")
+
+            // A wait that ends before the delay never shows it.
+            video.timeControlChanged(stalled: true)
+            video.timeControlChanged(stalled: false)
+            try await Task.sleep(nanoseconds: 700_000_000)
+            #expect(!video.showSpinner)
+            video.close()
+        }
+
+        // Guards the `firstFrameShown` branch in `didFail`, the hold in `holdForNetwork`, the
+        // `!self.networkStall` guard in `watchRate` (a failed item reads as paused, which must not become the
+        // play intent), and the timer in `armNetworkRetry`. The missing file fails as the player reports a
+        // network fault, and the pool gives the next try a new item.
+        @Test("rule 11: a network failure after the first frame holds the video and tries again; before it, it fails", .enabled(if: testkitAvailable, testkitSkipReason))
+        func networkFailureAfterFirstFrameHolds() async throws {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("showing-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let clip = folder.appendingPathComponent("clip.mp4")
+            let pool = pool(size: 3)
+            let held = VideoShowing(pool: pool, spinnerDelay: 10, stallSpinnerDelay: 0.1, networkRetryDelay: 0.2)
+            let bare = VideoShowing(pool: pool, spinnerDelay: 10)
+            var failures: [VideoShowingFailure] = []
+            held.onFailure = { failures.append($0) }
+
+            held.show(VideoShowingSpec(url: clip.absoluteString, key: "held", hasStill: true))
+            held.frameShown()
+            bare.show(VideoShowingSpec(url: clip.absoluteString, key: "bare", hasStill: true))
+
+            #expect(await waitUntilEngine { bare.failure == .player(.network) }, "no first frame: the failure shows")
+            let player = try #require(held.player)
+            let first = player.avPlayer.currentItem
+            #expect(await waitUntilEngine { player.avPlayer.currentItem !== first }, "it tried again, on a new item")
+            #expect(held.failure == nil && failures.isEmpty)
+            #expect(held.player === player, "it keeps its player")
+            #expect(await waitUntilEngine { held.showSpinner })
+
+            held.userPause()
+            #expect(!held.showSpinner, "a paused video waits for nothing")
+            held.userPlay()
+            #expect(await waitUntilEngine { held.showSpinner })
+
+            try FileManager.default.copyItem(at: URL(string: movie)!, to: clip)
+            #expect(await waitUntilEngine(timeout: 10) { player.positionMs > 500 }, "the next try plays")
+            #expect(await waitUntilEngine { !held.showSpinner })
+            #expect(held.failure == nil && failures.isEmpty)
+            held.close()
+            bare.close()
+        }
+
         // Guards the pool's eviction observer path: a re-point by another holder ends this hold.
         @Test("rule 10: another holder re-pointing the key shows the still, with no polling")
         func repointByAnotherHolderEvicts() {
