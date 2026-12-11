@@ -544,6 +544,137 @@ extension EngineTests {
             video.close()
         }
 
+        /// A session whose other-app audio is switched by the test, recording what Digia asks of it.
+        @MainActor
+        final class OtherAudioSession {
+            var setting = SoundSession.Setting(category: .soloAmbient, mode: .default, options: [])
+            var otherPlaying: Bool
+            private(set) var activations = 0
+            private(set) var applied: [SoundSession.Setting] = []
+            init(otherPlaying: Bool) { self.otherPlaying = otherPlaying }
+            var operations: SoundSession.Operations {
+                SoundSession.Operations(
+                    current: { self.setting },
+                    apply: { self.setting = $0; self.applied.append($0) },
+                    activate: { self.activations += 1 },
+                    isOtherAudioPlaying: { self.otherPlaying })
+            }
+        }
+
+        private func pool(audio: OtherAudioSession) -> VideoPlayerPool {
+            let pool = pool()
+            pool.soundSession.operations = audio.operations
+            return pool
+        }
+
+        // AV-03. Fails if: `syncSound` claims the sound while another app's audio plays: the session
+        // went exclusive `.playback` and paused the user's music.
+        @Test("another app's audio already plays: an unmuted autoplay video plays muted, the session stays ambient")
+        func otherAudioMutesAutoplay() async throws {
+            let audio = OtherAudioSession(otherPlaying: true)
+            let pool = pool(audio: audio)
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+
+            video.show(audible("a"))
+
+            #expect(await waitUntilEngine { told == 1 })
+            let player = try #require(video.player)
+            #expect(player.avPlayer.isMuted)
+            #expect(!video.ownsSound)
+            #expect(!pool.sound.hasOwner)
+            #expect(audio.setting.category == .ambient)
+            #expect(!audio.applied.contains { $0.category == .playback })
+            #expect(audio.activations == 0)
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus == .playing }, "it plays on")
+            video.close()
+        }
+
+        // AV-03. Fails if: a story page (`.viewerPage`, claimed as the user's) bypasses the check.
+        @Test("another app's audio already plays: a story page opened unmuted starts muted and plays")
+        func otherAudioMutesStoryPage() async throws {
+            let audio = OtherAudioSession(otherPlaying: true)
+            let pool = pool(audio: audio)
+            let page = showing(pool)
+            var told = 0
+            page.onMutedByOther = { told += 1 }
+
+            page.show(audible("page", priority: .viewerPage))
+
+            #expect(await waitUntilEngine { told == 1 })
+            let player = try #require(page.player)
+            #expect(player.avPlayer.isMuted)
+            #expect(!pool.sound.hasOwner)
+            #expect(audio.setting.category == .ambient)
+            #expect(audio.activations == 0)
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus == .playing })
+            page.close()
+        }
+
+        // AV-03. Fails if: the video is unmuted (or the session changed) when the other app stops.
+        @Test("the other app's audio stopping later leaves the muted video muted and playing")
+        func otherAudioStoppingChangesNothing() async throws {
+            let audio = OtherAudioSession(otherPlaying: true)
+            let pool = pool(audio: audio)
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { told == 1 })
+            let player = try #require(video.player)
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus == .playing })
+
+            audio.otherPlaying = false
+            video.interruptionEnded(shouldResume: true)
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            #expect(player.avPlayer.isMuted)
+            #expect(player.avPlayer.timeControlStatus != .paused)
+            #expect(!pool.sound.hasOwner)
+            #expect(audio.setting.category == .ambient)
+            #expect(told == 1)
+            video.close()
+        }
+
+        // AV-03. Fails if: the check fires with no other audio: Digia videos would never get sound.
+        @Test("no other app's audio: an unmuted autoplay video takes the session and plays with sound")
+        func noOtherAudioKeepsSound() async throws {
+            let audio = OtherAudioSession(otherPlaying: false)
+            let pool = pool(audio: audio)
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+
+            video.show(audible("a"))
+
+            #expect(await waitUntilEngine { video.ownsSound })
+            #expect(video.player?.avPlayer.isMuted == false)
+            #expect(audio.setting.category == .playback)
+            #expect(audio.activations == 1)
+            #expect(told == 0)
+            video.close()
+        }
+
+        // AV-03. Fails if: the user's own unmute is refused while other audio plays.
+        @Test("another app's audio plays: the user's unmute still takes the sound")
+        func userUnmuteTakesSoundOverOtherAudio() async throws {
+            let audio = OtherAudioSession(otherPlaying: true)
+            let pool = pool(audio: audio)
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { told == 1 })
+            let player = try #require(video.player)
+
+            player.setMuted(false)  // the view's own control: the user's level change
+
+            #expect(await waitUntilEngine { video.ownsSound })
+            #expect(audio.setting.category == .playback)
+            video.close()
+        }
+
         // Fails if: `syncSound` stops letting go of the sound when the player is paused.
         @Test("pausing the owner lets go of the sound, and leaves its player's level alone")
         func pausingTheOwnerReleases() async throws {

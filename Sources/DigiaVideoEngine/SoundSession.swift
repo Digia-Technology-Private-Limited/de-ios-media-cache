@@ -15,6 +15,10 @@ import Foundation
 /// - The sound has no owner: the remembered setting is put back, but only while the session is still
 ///   what Digia set. If the host changed it meanwhile, it is left as the host has it.
 ///
+/// Another app's audio already playing when a Digia video would become audible by itself: the
+/// session is not touched (it stays `.ambient`, mixing), and the video plays muted (AV-03,
+/// `VideoShowing` rule 10). Only the user's own unmute takes the session.
+///
 /// An interruption (another app, a call) pauses the `AVPlayer`; its showing mutes it, lets the
 /// sound go (which comes back here, so the session mixes again) and plays it on muted (#2). Every session call is best effort: a failure changes nothing
 /// else. Main thread only.
@@ -31,6 +35,9 @@ final class SoundSession {
         var current: @MainActor () -> Setting
         var apply: @MainActor (Setting) -> Void
         var activate: @MainActor () -> Void
+        /// Another app's audio plays now (music, a podcast, Safari), or the system asks secondary
+        /// audio to be silent for it.
+        var isOtherAudioPlaying: @MainActor () -> Bool = { false }
 
         static let system = Operations(
             current: {
@@ -41,7 +48,11 @@ final class SoundSession {
                 try? AVAudioSession.sharedInstance().setCategory(
                     setting.category, mode: setting.mode, options: setting.options)
             },
-            activate: { try? AVAudioSession.sharedInstance().setActive(true) }
+            activate: { try? AVAudioSession.sharedInstance().setActive(true) },
+            isOtherAudioPlaying: {
+                let session = AVAudioSession.sharedInstance()
+                return session.isOtherAudioPlaying || session.secondaryAudioShouldBeSilencedHint
+            }
         )
     }
 
@@ -63,6 +74,10 @@ final class SoundSession {
         guard operations.current().category == .soloAmbient else { return }
         operations.apply(Setting(category: .ambient, mode: .default, options: []))
     }
+
+    /// Another app's audio already plays: a Digia video that starts by itself (autoplay, a mount, a
+    /// story page opened unmuted) must not take the session from it (AV-03). It plays muted instead.
+    var isOtherAudioPlaying: Bool { operations.isOtherAudioPlaying() }
 
     /// `SoundOwner.onOwnerChanged`.
     func ownerChanged(hasOwner: Bool) {

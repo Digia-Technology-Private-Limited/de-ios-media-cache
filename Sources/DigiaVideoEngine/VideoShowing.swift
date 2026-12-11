@@ -118,7 +118,9 @@ public enum VideoShowingState: Equatable {
 ///    audible. When the sound moves to another showing of the same player (a story's next page, a
 ///    replay, a rail card's handover) nothing is muted: the sound goes on there. A showing that
 ///    gives its player up while another showing of it still plays it audibly hands the sound to
-///    that one.
+///    that one. Another app's audio already playing while no Digia video holds the sound (AV-03):
+///    a video that would claim it by itself (not a user unmute or play) plays on muted instead,
+///    gets `onMutedByOther`, and the session is left mixing; the other app stopping changes nothing.
 /// 11. A video that showed its first frame and then waits for data (`timeControlStatus` waiting
 ///    to play to minimize stalls, or for the network, below) for `stallSpinnerDelay` shows
 ///    `showSpinner` over its last frame, also with a still. It goes when the video plays again, is
@@ -862,6 +864,16 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if !userAction, player?.hasUnsettledNativeChange == true { return }
         let reason: SoundOwner.Reason =
             userAction || userPlayed || held == .user || spec?.priority == .viewerPage ? .user : .authored
+        // Another app's audio already plays and no Digia video holds the session (AV-03): a video
+        // that starts audible by itself (autoplay, a mount, a story page opened unmuted) does not
+        // take the session from it. It plays on, muted, and the view shows the mute; the other
+        // app stopping later changes nothing. Only the user's own unmute or play claims the sound.
+        if !userAction, !userPlayed, held == nil, !pool.sound.hasOwner, pool.soundSession.isOtherAudioPlaying {
+            VideoEngineDebug.log("sound not claimed: another app's audio plays, the video plays muted")
+            pool.sound.ownWrite { player?.setMuted(true) }
+            onMutedByOther?()
+            return
+        }
         if pool.sound.claim(soundClaim, reason: reason) {
             ownsSound = true
             silencedByOther = false
