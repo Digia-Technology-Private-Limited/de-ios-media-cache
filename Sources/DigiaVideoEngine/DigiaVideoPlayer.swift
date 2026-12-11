@@ -131,6 +131,11 @@ public final class DigiaVideoPlayer {
     /// again leaves AVPlayer waiting for its bytes for good, so the pool gives the next borrow a
     /// new item (`VideoPlayerPool.hasFailed`).
     private(set) var offlineFailed = false
+    /// Whether a video track can be decoded (`failIfUndecodable`); true when it cannot be asked. A
+    /// test replaces it: no fixture is undecodable on every host (the simulator decodes High 4:4:4).
+    var isTrackDecodable: @MainActor (AVAssetTrack) async -> Bool = { track in
+        (try? await track.load(.isDecodable)) ?? true
+    }
     /// The player was given another item since the last `takeReopened()`.
     private var reopened = false
     private var released = false
@@ -663,6 +668,7 @@ public final class DigiaVideoPlayer {
             guard !ready else { return }
             ready = true
             if output == .pixelBuffers { loadRotation(item) }
+            failIfUndecodable(item)
             sendBufferFirstFrame()
             applyPlayState()
             // Draw the first frame even when nothing plays.
@@ -741,6 +747,26 @@ public final class DigiaVideoPlayer {
         bufferSeen = true
         waitingForFrame = false
         sendBufferFirstFrame()
+    }
+
+    /// AVFoundation plays the sound of a video track no decoder can read (H.264 High 4:4:4), draws
+    /// nothing and fails nothing. `AVAssetTrack.isDecodable` knows: a ready item whose asset has
+    /// video tracks and none decodable fails now as `.decode`, once per item. The tracks are loaded
+    /// asynchronously, so the main thread never waits; a track that cannot be asked counts as
+    /// decodable, so a doubt never fails a video that may play.
+    private func failIfUndecodable(_ item: AVPlayerItem) {
+        Task { @MainActor [weak self] in
+            guard let tracks = try? await item.asset.loadTracks(withMediaType: .video), !tracks.isEmpty else { return }
+            for track in tracks {
+                guard let self else { return }
+                if await self.isTrackDecodable(track) { return }
+            }
+            guard let self, self.isCurrent(item) else { return }
+            let error = AVError(.undecodableMediaData, userInfo: [
+                NSLocalizedDescriptionKey: "The video's track cannot be decoded on this device: its codec or profile is not supported.",
+            ])
+            self.notify { $0.videoPlayer(self, didFail: .decode, error: error) }
+        }
     }
 
     /// The frame comes out of the output unturned: the track's transform goes with the first frame.
