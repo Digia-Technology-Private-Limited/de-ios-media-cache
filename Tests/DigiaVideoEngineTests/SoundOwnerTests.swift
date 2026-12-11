@@ -476,10 +476,10 @@ extension EngineTests {
 
         // #2. Fails if: `interruptionBegan` stops muting (`setMuted(true)`), stops letting the sound go
         // first (`syncSound()`), stops telling the view (`onMutedByOther`), or stops playing again
-        // (`applyPlaying(true, ...)`): another app's music paused the Digia video. Fails too if
-        // `interruptionEnded` stops giving the sound back on resume.
-        @Test("another app's audio mutes the audible video, which plays on; resume gives its sound back")
-        func interruptionMutesAndResumeGivesSoundBack() async throws {
+        // (`applyPlaying(true, ...)`): another app's music paused the Digia video. AV-04: fails too if
+        // `interruptionEnded` changes anything on resume (unmutes, claims the sound, re-tells the view).
+        @Test("another app's audio mutes the audible video, which plays on; its end with resume changes nothing")
+        func interruptionMutesAndResumeChangesNothing() async throws {
             let pool = pool()
             let video = showing(pool)
             var told = 0
@@ -497,9 +497,61 @@ extension EngineTests {
             #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused }, "it plays on")
 
             video.interruptionEnded(shouldResume: true)
+            try await Task.sleep(nanoseconds: 500_000_000)
 
-            #expect(!player.avPlayer.isMuted)
-            #expect(await waitUntilEngine { video.ownsSound }, "claimed once the restart settles")
+            #expect(player.avPlayer.isMuted, "stays muted, in step with the view's mute icon")
+            #expect(!video.ownsSound)
+            #expect(!pool.sound.hasOwner, "the session stays ambient")
+            #expect(player.avPlayer.timeControlStatus != .paused, "still playing")
+            #expect(told == 1)
+            video.close()
+        }
+
+        // AV-04. Fails if: `interruptionEnded(shouldResume: false)` changes the muted, playing video.
+        @Test("an interruption ending without resume changes nothing either")
+        func interruptionEndWithoutResumeChangesNothing() async throws {
+            let audio = OtherAudioSession(otherPlaying: false)
+            let pool = pool(audio: audio)
+            let video = showing(pool)
+            var told = 0
+            video.onMutedByOther = { told += 1 }
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { video.ownsSound })
+            #expect(audio.setting.category == .playback)
+            let player = try #require(video.player)
+            player.avPlayer.pause()
+            video.interruptionBegan()
+            #expect(audio.setting.category == .ambient)
+
+            video.interruptionEnded(shouldResume: false)
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            #expect(player.avPlayer.isMuted)
+            #expect(!pool.sound.hasOwner)
+            #expect(audio.setting.category == .ambient)
+            #expect(player.avPlayer.timeControlStatus != .paused)
+            #expect(told == 1)
+            video.close()
+        }
+
+        // AV-04. Fails if: the session goes back to `.playback` when the interruption ends with resume.
+        @Test("an interruption ending with resume leaves the session ambient")
+        func interruptionEndWithResumeKeepsAmbient() async throws {
+            let audio = OtherAudioSession(otherPlaying: false)
+            let pool = pool(audio: audio)
+            let video = showing(pool)
+            video.show(audible("a"))
+            #expect(await waitUntilEngine { video.ownsSound })
+            video.player?.avPlayer.pause()
+            video.interruptionBegan()
+            let applied = audio.applied.count
+
+            video.interruptionEnded(shouldResume: true)
+            try await Task.sleep(nanoseconds: 500_000_000)
+
+            #expect(audio.setting.category == .ambient)
+            #expect(audio.applied.count == applied, "no session change")
+            #expect(video.player?.avPlayer.isMuted == true)
             video.close()
         }
 
@@ -524,8 +576,7 @@ extension EngineTests {
             inline.close()
         }
 
-        // #2. Fails if: a level the host or user set after the interruption does not clear
-        // `mutedByInterruption`: a surface that showed the mute on its own icon would be unmuted.
+        // #2. Fails if: a video whose host set muted after the interruption is unmuted when it ends.
         @Test("a video whose host took the interruption's mute stays muted when it ends")
         func interruptionMuteTakenByHostStays() async throws {
             let pool = pool()
