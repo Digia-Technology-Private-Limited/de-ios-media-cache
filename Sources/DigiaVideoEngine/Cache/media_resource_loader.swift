@@ -25,7 +25,7 @@ import AVFoundation
 import Foundation
 
 /// AVAssetResourceLoaderDelegate that routes playback through the range cache.
-/// Origin URLs are wrapped in the private `digia-media-cache` scheme (never
+/// Origin URLs are wrapped in a private `digia-media-cache-<origin scheme>` scheme (never
 /// touching the network, so no ATS exception is needed); the delegate runs on
 /// its own serial queue, never the main thread.
 /// Its mutable state is confined to `delegateQueue`, so it can be shared across threads.
@@ -37,10 +37,13 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// error.
     public static let httpStatusErrorDomain = "tech.digia.engage.media.cache.http"
 
-    /// Wraps an origin URL in the private cache scheme. Nil when the origin
-    /// cannot be represented (the caller then loads it directly, uncached).
+    /// Wraps an origin URL in the private cache scheme by prefixing its scheme:
+    /// `https://host/a.mp4` becomes `digia-media-cache-https://host/a.mp4`. Only the scheme
+    /// changes, because nesting the whole origin after `scheme://` puts its `:` in the host
+    /// part, which iOS 17 drops when parsing (`https//host`), so every cached video failed.
+    /// Nil when the origin cannot be represented (the caller then loads it directly, uncached).
     public static func assetURL(for url: URL) -> URL? {
-        URL(string: scheme + "://" + url.absoluteString)
+        URL(string: scheme + "-" + url.absoluteString)
     }
 
     /// False for streams and anything that is not a plain http(s) file. A stream is
@@ -56,8 +59,8 @@ public final class MediaResourceLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     /// Recovers the origin URL from a wrapped asset URL. Nil for foreign URLs.
     public static func originURL(from assetURL: URL) -> URL? {
-        guard assetURL.scheme == scheme else { return nil }
-        let prefix = scheme + "://"
+        let prefix = scheme + "-"
+        guard assetURL.scheme?.hasPrefix(prefix) == true else { return nil }
         let absolute = assetURL.absoluteString
         guard absolute.hasPrefix(prefix) else { return nil }
         return URL(string: String(absolute.dropFirst(prefix.count)))

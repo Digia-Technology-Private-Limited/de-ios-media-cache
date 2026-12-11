@@ -337,7 +337,7 @@ struct MediaLoadingRequestTests {
             let origin = URL(string: absolute)!
             let asset = MediaResourceLoader.assetURL(for: origin)
             #expect(asset != nil)
-            #expect(asset?.scheme == MediaResourceLoader.scheme)
+            #expect(asset?.scheme?.hasPrefix(MediaResourceLoader.scheme) == true)
             #expect(MediaResourceLoader.originURL(from: asset!) == origin)
         }
         #expect(MediaResourceLoader.originURL(from: URL(string: "https://cdn.example.com/a.mp4")!) == nil)
@@ -353,6 +353,6 @@ struct MediaLoadingRequestTests {
         let item = loader.playerItem(for: videoURL())
 
         #expect(item != nil)
-        #expect((item?.asset as? AVURLAsset)?.url.scheme == MediaResourceLoader.scheme)
+        #expect((item?.asset as? AVURLAsset)?.url.scheme == MediaResourceLoader.scheme + "-https")
     }
 }
