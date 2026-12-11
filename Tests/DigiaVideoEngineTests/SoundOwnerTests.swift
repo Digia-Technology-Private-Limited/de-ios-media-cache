@@ -390,9 +390,10 @@ extension EngineTests {
             VideoShowing(pool: pool, spinnerDelay: 10)
         }
 
-        // Fails if: `claim` does not tell the previous owner, or `soundTaken()` does not mute the held
-        // player and report `onMutedByOther`.
-        @Test("a second video that becomes audible takes the sound; the first is muted and told")
+        // Scenario 3B: the second video to start pauses the first (`PlaybackOwner`), which lets the
+        // sound go itself. Fails if: the paused first keeps the sound, or is muted and told as if it
+        // played on beside the second.
+        @Test("a second video that starts pauses the first, which lets the sound go; the second takes it")
         func secondAudibleVideoTakesTheSound() async throws {
             let pool = pool()
             let first = showing(pool), second = showing(pool)
@@ -406,8 +407,9 @@ extension EngineTests {
             #expect(await waitUntilEngine { second.ownsSound })
 
             #expect(!first.ownsSound)
-            #expect(firstTold == 1)
-            #expect(first.player?.avPlayer.isMuted == true)
+            #expect(first.player?.avPlayer.rate == 0, "paused, not merely muted")
+            #expect(firstTold == 0)
+            #expect(first.player?.avPlayer.isMuted == false, "its level is left alone for its resume")
             #expect(secondTold == 0)
             #expect(second.player?.avPlayer.isMuted == false)
             first.close(); second.close()
@@ -415,7 +417,9 @@ extension EngineTests {
 
         // Fails if: the `.authored`/`.user` refusal is lost (`claim`), or the refusal stops muting the
         // player and calling `onMutedByOther` (`syncSound`).
-        @Test("an authored unmuted mount while the user's choice owns the sound stays muted and is told")
+        // Scenario 3B: the mount pauses the page, which lets the user's sound go; the mount, refused
+        // as it started, is handed the sound back (`soundReturned`) and plays audible.
+        @Test("an authored unmuted mount over the user's owner pauses it and ends up with the sound")
         func authoredMountRefusedWhileUserOwns() async throws {
             let pool = pool()
             let page = showing(pool), mounted = showing(pool)
@@ -427,12 +431,11 @@ extension EngineTests {
 
             mounted.show(audible("card"))
 
-            #expect(await waitUntilEngine { mountedTold == 1 })
-            #expect(mounted.player?.avPlayer.isMuted == true)
-            #expect(!mounted.ownsSound)
-            #expect(page.ownsSound)
+            #expect(await waitUntilEngine { mounted.ownsSound })
+            #expect(mounted.player?.avPlayer.isMuted == false)
+            #expect(!page.ownsSound)
+            #expect(page.player?.avPlayer.rate == 0, "the page is paused under the mount")
             #expect(pageTold == 0)
-            #expect(page.player?.avPlayer.isMuted == false)
             page.close(); mounted.close()
         }
 
@@ -447,11 +450,11 @@ extension EngineTests {
             #expect(await waitUntilEngine { inline.ownsSound })
             pip.show(audible("pip"))
             #expect(await waitUntilEngine { pip.ownsSound })
-            #expect(inline.player?.avPlayer.isMuted == true)
+            #expect(inline.player?.avPlayer.rate == 0, "Scenario 3B: paused under the PiP")
 
             pip.close()
 
-            #expect(inline.ownsSound)
+            #expect(await waitUntilEngine { inline.ownsSound }, "it resumes and takes the sound again")
             #expect(pool.sound.currentOwner != nil)
             #expect(inline.player?.avPlayer.isMuted == false)
             inline.close()
@@ -626,12 +629,11 @@ extension EngineTests {
 
             pip.interruptionBegan()
 
-            #expect(inline.player?.avPlayer.isMuted == true)
+            #expect(inline.player?.avPlayer.rate == 0, "Scenario 3B: paused under the PiP, so silent")
             #expect(!inline.ownsSound)
             #expect(!pool.sound.hasOwner)
-            pip.close()
-            #expect(inline.player?.avPlayer.isMuted == true, "still silent after the PiP closes")
-            inline.close()
+            #expect(pip.player?.avPlayer.isMuted == true)
+            inline.close(); pip.close()
         }
 
         // #2. Fails if: a video whose host set muted after the interruption is unmuted when it ends.
@@ -828,34 +830,34 @@ extension EngineTests {
             // An update of the level that is not turning the sound on: `show` writes it itself.
             first.show(VideoShowingSpec(url: movie, key: "a", muted: false, volume: 0.02))
 
+            #expect(pool.sound.heldReason == .authored, "the showing's own write did not make it the user's")
+            #expect(firstTold == 0)
             second.show(audible("b"))
 
-            #expect(await waitUntilEngine { second.ownsSound }, "authored takes from authored")
-            #expect(firstTold == 1)
+            #expect(await waitUntilEngine { second.ownsSound })
+            #expect(pool.sound.heldReason == .authored)
             first.close(); second.close()
         }
 
         // Fails if: `levelChangedVolume` stops treating a level not written by a showing as the user's, or
         // maps it to an authored claim (refused here, because the page owns for the user).
-        @Test("an unmute made by anyone but the showing is the user's: it takes the sound from a story page")
+        // (Scenario 3B: two videos no longer play side by side, so the claim's reason is read off the
+        // owner instead of a story page losing to it.)
+        @Test("an unmute made by anyone but the showing is the user's: it claims the sound as the user's")
         func controlsUnmuteIsTheUsers() async throws {
             let pool = pool()
-            let page = showing(pool), card = showing(pool)
-            var pageTold = 0
-            page.onMutedByOther = { pageTold += 1 }
-            page.show(audible("page", priority: .viewerPage))
+            let card = showing(pool)
             card.show(VideoShowingSpec(url: movie, key: "card", muted: true, volume: 0.01))
-            #expect(await waitUntilEngine { page.ownsSound })
             let cardPlayer = try #require(card.player)
             #expect(await waitUntilEngine { cardPlayer.avPlayer.timeControlStatus != .paused })
+            #expect(!card.ownsSound)
 
             // The Flutter controls' mute button writes the player.
             cardPlayer.setMuted(false)
 
             #expect(card.ownsSound)
-            #expect(!page.ownsSound)
-            #expect(pageTold == 1)
-            page.close(); card.close()
+            #expect(pool.sound.heldReason == .user)
+            card.close()
         }
 
         // SO-05, SO-10, UP-04. Fails if: `DigiaVideoPlayer` stops observing `isMuted` straight on its
@@ -864,30 +866,22 @@ extension EngineTests {
         @Test("AVKit's mute button writing the AVPlayer is the user's: an unmute takes the sound, a mute lets it go")
         func avKitMuteButtonIsTheUsers() async throws {
             let pool = pool()
-            let page = showing(pool), card = showing(pool)
-            var pageTold = 0
-            page.onMutedByOther = { pageTold += 1 }
-            page.show(audible("page", priority: .viewerPage))
+            let card = showing(pool)
             card.show(VideoShowingSpec(url: movie, key: "card", muted: true, volume: 0.01))
-            #expect(await waitUntilEngine { page.ownsSound })
             let cardPlayer = try #require(card.player)
             #expect(await waitUntilEngine { cardPlayer.avPlayer.timeControlStatus != .paused })
 
             cardPlayer.avPlayer.isMuted = false
 
-            // Taken once it lasts (`externalSettleDelay`).
+            // Taken once it lasts (`externalSettleDelay`), as the user's.
             #expect(await waitUntilEngine { card.ownsSound })
-            #expect(!page.ownsSound)
-            #expect(pageTold == 1)
-            #expect(page.player?.avPlayer.isMuted == true)
+            #expect(pool.sound.heldReason == .user)
 
             cardPlayer.avPlayer.isMuted = true
 
-            // The card lets go, and the page it took the sound from gets it back (#3).
             #expect(await waitUntilEngine { !card.ownsSound })
-            #expect(page.ownsSound)
-            #expect(page.player?.avPlayer.isMuted == false)
-            page.close(); card.close()
+            #expect(!pool.sound.hasOwner)
+            card.close()
         }
 
         /// `a` unmuted by the user (owns as the user's) and `b` unmuted but paused by the user: the
@@ -955,9 +949,10 @@ extension EngineTests {
             bPlayer.avPlayer.play()
 
             #expect(await waitUntilEngine { b.ownsSound })
+            #expect(pool.sound.heldReason == .user)
             #expect(!a.ownsSound)
-            #expect(a.player?.avPlayer.isMuted == true)
-            #expect(aTold == 1)
+            #expect(a.player?.avPlayer.rate == 0, "Scenario 3B: the user's play pauses A")
+            #expect(aTold == 0)
             #expect(bTold == 0)
             #expect(!bPlayer.avPlayer.isMuted)
             a.close(); b.close()
@@ -1018,23 +1013,19 @@ extension EngineTests {
         @Test("a spec update that turns the sound on is the user's choice and takes the sound from a story page")
         func unmutingUpdateIsTheUsers() async throws {
             let pool = pool()
-            let page = showing(pool), card = showing(pool)
-            var pageTold = 0, cardTold = 0
-            page.onMutedByOther = { pageTold += 1 }
+            let card = showing(pool)
+            var cardTold = 0
             card.onMutedByOther = { cardTold += 1 }
-            page.show(audible("page", priority: .viewerPage))
             card.show(VideoShowingSpec(url: movie, key: "card", muted: true, volume: 0.01))
-            #expect(await waitUntilEngine { page.ownsSound })
             let cardPlayer = try #require(card.player)
             #expect(await waitUntilEngine { cardPlayer.avPlayer.timeControlStatus != .paused })
 
             card.show(audible("card"))
 
             #expect(card.ownsSound)
-            #expect(!page.ownsSound)
-            #expect(pageTold == 1)
+            #expect(pool.sound.heldReason == .user)
             #expect(cardTold == 0)
-            page.close(); card.close()
+            card.close()
         }
 
         // Fails if: `silencePlayer` stops skipping the mute when the owner holds the same player, or the
@@ -1113,9 +1104,11 @@ extension EngineTests {
             #expect(joined.ownsSound, "handed over in the same turn")
             #expect(pool.sound.heldReason == .user, "for the user's choice, as the page held it")
             other.show(audible("other"))
-            #expect(await waitUntilEngine { otherTold == 1 }, "an authored video is refused: the sound is the joined one's")
-            #expect(other.player?.avPlayer.isMuted == true)
-            #expect(!shared.avPlayer.isMuted && joined.ownsSound)
+            // Scenario 3B: the joined showing never let the shared player play unowned. The other
+            // video now pauses it, so the sound passes to the other, never to two at once.
+            #expect(await waitUntilEngine { other.ownsSound })
+            #expect(shared.avPlayer.rate == 0 && !joined.ownsSound)
+            #expect(other.player?.avPlayer.isMuted == false)
             joined.close(); other.close()
         }
 
@@ -1136,8 +1129,10 @@ extension EngineTests {
             card.userPlay()
 
             #expect(await waitUntilEngine { card.ownsSound })
+            #expect(pool.sound.heldReason == .user)
             #expect(!page.ownsSound)
-            #expect(pageTold == 1)
+            #expect(page.player?.avPlayer.rate == 0, "Scenario 3B: the page pauses under the card")
+            #expect(pageTold == 0)
             #expect(cardTold == 0)
             page.close(); card.close()
         }
@@ -1203,9 +1198,13 @@ extension EngineTests {
             #expect(!silentPlayer.hasAudioTrack)
             #expect(talker.player?.hasAudioTrack == true)
             #expect(!silent.ownsSound)
-            #expect(talker.ownsSound)
             #expect(talkerTold == 0 && silentTold == 0)
             #expect(talker.player?.avPlayer.isMuted == false)
+            // Scenario 3B: the talker is paused under the silent video; it gets the sound back when
+            // the silent one leaves.
+            #expect(!talker.ownsSound)
+            silent.close()
+            #expect(await waitUntilEngine { talker.ownsSound })
             talker.close(); silent.close()
         }
 
