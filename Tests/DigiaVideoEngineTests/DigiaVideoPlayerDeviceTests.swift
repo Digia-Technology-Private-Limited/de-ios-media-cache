@@ -20,6 +20,14 @@ extension EngineTests {
             return player
         }
 
+        /// A pool's player that takes every video track for undecodable (`DigiaVideoPlayer.isTrackDecodable`).
+        private let undecodablePlayer: @MainActor (AVPlayerItem) -> DigiaVideoPlayer = { item in
+            let player = DigiaVideoPlayer(player: AVPlayer(playerItem: item))
+            player.output = .pixelBuffers
+            player.isTrackDecodable = { _ in false }
+            return player
+        }
+
         // 1a. Guards `sendBufferFirstFrame` and `frameArrived`: real buffers arrive, `onNewFrame`
         // fires, and the first frame carries the movie's size with no rotation.
         @Test("pixel buffers: frames arrive and the first frame has the movie's size")
@@ -447,42 +455,42 @@ extension EngineTests {
             #expect(log.firstFrames == [.firstFrame(width: 320, height: 240, rotation: 0)])
         }
 
-        // FM-10. Guards `watchFirstFrame` in `VideoShowing`: a video track no decoder reads (H.264
-        // High 4:4:4) is ready and its clock runs, yet no frame ever comes and AVFoundation reports
-        // nothing. It fails as decode once it played the timeout; a movie that draws never does.
-        @Test("a video track that plays with no first frame fails as decode; one that draws does not")
-        func noFirstFrameFailsAsDecode() async throws {
+        // FM-10. Guards `failIfUndecodable` in `DigiaVideoPlayer`: a video track no decoder reads (H.264
+        // High 4:4:4 on a device) is ready and its clock runs, yet no frame ever comes and AVFoundation
+        // reports nothing. `AVAssetTrack.isDecodable` says so, so the item fails as decode as soon as
+        // it is ready, not after seconds of playing. The simulator decodes High 4:4:4, so the answer is
+        // the test's: what is under test is the decision on the item's real tracks, and the failure.
+        @Test("a video whose tracks are not decodable fails as decode up front")
+        func undecodableTrackFailsUpFront() async throws {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
-            let pool = rig.pool(maxPlayers: 3)
+            let pool = rig.pool(maxPlayers: 2, makePlayer: undecodablePlayer)
             defer { pool.release() }
-            let broken = VideoShowing(pool: pool, spinnerDelay: 10, firstFrameTimeout: 1)
-            let good = VideoShowing(pool: pool, spinnerDelay: 10, firstFrameTimeout: 1)
+            let video = VideoShowing(pool: pool, spinnerDelay: 10)
             var failures: [VideoShowingFailure] = []
-            broken.onFailure = { failures.append($0) }
 
-            broken.show(VideoShowingSpec(url: try rig.resourceURL("yuv444.mp4").absoluteString, key: "broken"))
-            good.show(VideoShowingSpec(url: rig.movieURL().absoluteString, key: "good"))
+            video.show(VideoShowingSpec(url: rig.movieURL().absoluteString, key: "a"))
+            let player = try #require(video.player)
+            video.onFailure = { failures.append($0) }
 
             #expect(await waitForPlayback { !failures.isEmpty })
             #expect(failures == [.player(.decode)])
-            #expect(broken.player == nil, "a failed showing gives its player back")
-            let player = try #require(good.player)
-            #expect(await waitForPlayback { player.positionMs > 2_000 })
-            #expect(good.failure == nil)
-            broken.close(); good.close()
+            #expect(player.positionMs < 1_000, "up front: it had played next to nothing, not seconds")
+            #expect(video.player == nil, "a failed showing gives its player back")
+            video.close()
         }
 
-        // FM-11. Guards `tracksKnown` in `VideoShowing`: an item with no video track never draws a
-        // frame, so a bare showing spun forever while its sound played. It keeps its still, with no
-        // spinner, and does not fail.
+        // FM-11. Guards `tracksKnown` in `VideoShowing` and the empty-tracks guard of `failIfUndecodable`: an
+        // item with no video track never draws a frame, so a bare showing spun forever while its sound
+        // played. It keeps its still, with no spinner, and does not fail, though every video track it
+        // could have would be taken for undecodable.
         @Test("an audio-only file shows no spinner and does not fail")
         func audioOnlyShowsNoSpinner() async throws {
             let rig = try await DeviceRig.make()
             defer { rig.end() }
-            let pool = rig.pool(maxPlayers: 2)
+            let pool = rig.pool(maxPlayers: 2, makePlayer: undecodablePlayer)
             defer { pool.release() }
-            let video = VideoShowing(pool: pool, spinnerDelay: 0.05, firstFrameTimeout: 1)
+            let video = VideoShowing(pool: pool, spinnerDelay: 0.05)
 
             video.show(VideoShowingSpec(url: try rig.resourceURL("audio-only.mp4").absoluteString, key: "a"))
 
