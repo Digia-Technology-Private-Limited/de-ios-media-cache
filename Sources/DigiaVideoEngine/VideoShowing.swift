@@ -231,6 +231,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private(set) var wantsPlaying = false
     private var appPaused = false
     private var resumeWhenActive = false
+    /// A later Digia video started playing (Scenario 3B, `VideoPlayerPool.playback`): this one is
+    /// paused until that one lets go, still meaning to play.
+    private(set) var pausedByPreemption = false
     /// This showing owns the pool's sound.
     private(set) var ownsSound = false
     /// The user played (`userPlay`) and the sound that play makes is not claimed yet: the player
@@ -243,6 +246,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// What the pool's `SoundOwner` holds for this showing (the showing itself is not a public
     /// `SoundClaimant`).
     private lazy var soundClaim = SoundClaim(self)
+    /// What the pool's `PlaybackOwner` holds for this showing.
+    private lazy var playbackClaim = PlaybackClaim(self)
     /// The engine muted this audible player because another video took or refused it the sound;
     /// cleared once the user or the host sets a level, so only the engine's own mute is undone.
     private var silencedByOther = false
@@ -257,6 +262,14 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         init(_ showing: VideoShowing) { self.showing = showing }
         func soundTaken(by newOwner: SoundClaimant) { showing?.soundTaken(by: newOwner) }
         func soundReturned() -> Bool { showing?.soundReturned() ?? false }
+    }
+
+    private final class PlaybackClaim: PlaybackClaimant {
+        private(set) weak var showing: VideoShowing?
+        init(_ showing: VideoShowing) { self.showing = showing }
+        var playbackPlayer: DigiaVideoPlayer? { showing?.player }
+        func playbackPreempted(by newOwner: PlaybackClaimant) { showing?.playbackPreempted() }
+        func playbackResumed() -> Bool { showing?.playbackResumed() ?? false }
     }
 
     /// The player of the showing behind a sound claim, for `VideoPlayerPool.debugSnapshot`.
@@ -314,6 +327,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             soundTurnedOn = (old.muted && !spec.muted) || (old.volume <= 0 && spec.volume > 0)
         }
         if old.autoplay != spec.autoplay { setPlaying(spec.autoplay) }
+        // A plain re-show changes nothing about who plays: a preempted video stays paused.
         syncSound(userAction: soundTurnedOn)
     }
 
@@ -329,12 +343,14 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     public func setPlaying(_ playing: Bool) {
+        if playing { claimPlayback() }
         applyPlaying(playing, byUser: false)
     }
 
     /// A play from the view's own controls (a tap on the still of a video that lost its player, the
     /// floater joining it again): a person's action, so the sound it makes is theirs (rule 10).
     public func userPlay() {
+        claimPlayback()
         applyPlaying(true, byUser: true)
     }
 
@@ -345,6 +361,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func applyPlaying(_ playing: Bool, byUser: Bool) {
         wantsPlaying = playing
+        // A pause lets the playback go: the video it preempted resumes (Scenario 3B).
+        if !playing {
+            pausedByPreemption = false
+            pool.playback.release(playbackClaim)
+        }
         if !playing { userPlayed = false } else if byUser { userPlayed = true }
         defer {
             refreshState()
@@ -363,6 +384,10 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             return
         }
         if playing, seekPending { return }
+        if playing, pausedByPreemption {
+            player.pause()
+            return
+        }
         if playing { player.play() } else { player.pause() }
     }
 
@@ -381,13 +406,16 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             appPaused = false
             let resume = resumeWhenActive
             resumeWhenActive = false
-            if resume { setPlaying(true) }
+            // Only this video resumes: backgrounding never handed the playback on (Scenario 3B).
+            if resume { applyPlaying(true, byUser: false) }
         }
     }
 
     /// The view left: gives the player back (or discards one of the showing's own key).
     public func close() {
         reset()
+        pausedByPreemption = false
+        pool.playback.release(playbackClaim)
         appPaused = false
         resumeWhenActive = false
     }
@@ -431,6 +459,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         wantsPlaying = spec.autoplay
         request = (spec.key ?? ownKey, url, spec.key == nil)
         attemptBorrow()
+        // A mount that autoplays starts playing: it takes the playback (Scenario 3B). After the
+        // borrow, so a page that took over a rail card's player is seen to share it.
+        if spec.autoplay, failure == nil { claimPlayback() }
     }
 
     private func attemptBorrow() {
@@ -463,7 +494,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         dataStall = Self.isWaitingForData(player.avPlayer)
         self.player = player
         seekToStartIfReady()
-        setPlaying(wantsPlaying)
+        applyPlaying(wantsPlaying, byUser: false)
         if !spec.hasStill {
             let delay = spinnerDelay
             spinnerTask = Task { @MainActor [weak self] in
@@ -485,7 +516,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             Task { @MainActor in
                 guard let self, self.player === video, self.seekPending else { return }
                 self.seekPending = false
-                self.setPlaying(self.wantsPlaying)
+                self.applyPlaying(self.wantsPlaying, byUser: false)
             }
         }
     }
@@ -606,6 +637,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 if self.networkStall, player.timeControlStatus == .playing { self.cancelNetworkRetry() }
                 // A failed item reads as paused, which is not the user's pause.
                 guard self.failure == nil, !self.networkStall, !self.seekPending, !self.appPaused,
+                      !self.pausedByPreemption,
                       self.spec?.priority.isStage1 == false else { return }
                 let playing = player.timeControlStatus != .paused
                 if !playing, VideoPlayerPool.isFinished(player) { return }
@@ -648,6 +680,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         showSpinner = false
         lostPlayer = true
         refreshState()
+        releasePlayback()
         onGiveUp?()
     }
 
@@ -676,7 +709,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 }
                 if let item = fresh.avPlayer.currentItem { watch(item) }
                 seekToStartIfReady()
-                setPlaying(wantsPlaying)
+                applyPlaying(wantsPlaying, byUser: false)
                 return
             }
         }
@@ -760,6 +793,46 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         if let networkRetry { pool.cancelNetworkReturn(networkRetry) }
         networkRetry = nil
         refreshStallSpinner()
+        releasePlayback()
+    }
+
+    // MARK: - Playback (Scenario 3B)
+
+    /// Takes the playback focus: the video playing before pauses, unless it plays this very player.
+    private func claimPlayback() {
+        pausedByPreemption = false
+        pool.playback.claim(playbackClaim)
+    }
+
+    /// Lets the playback go (an end, a failure, a lost player): the video below resumes.
+    private func releasePlayback() {
+        pausedByPreemption = false
+        pool.playback.release(playbackClaim)
+    }
+
+    /// A later video took the playback: pause, still meaning to play, and let the sound go.
+    private func playbackPreempted() {
+        pausedByPreemption = true
+        player?.pause()
+        refreshState()
+        refreshStallSpinner()
+        syncSound()
+    }
+
+    /// The video above let go: play again where this one paused. False when it cannot play.
+    private func playbackResumed() -> Bool {
+        guard pausedByPreemption else { return wantsPlaying && failure == nil }
+        guard wantsPlaying, failure == nil, player != nil || lostPlayer else {
+            pausedByPreemption = false
+            return false
+        }
+        pausedByPreemption = false
+        if appPaused {
+            resumeWhenActive = true
+            return true
+        }
+        applyPlaying(true, byUser: false)
+        return true
     }
 
     // MARK: - DigiaVideoPlayerObserver
@@ -801,6 +874,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public func videoPlayerDidEnd(_ player: DigiaVideoPlayer) {
         guard player === self.player else { return }
         syncSound()
+        if spec?.loop != true { releasePlayback() }
         onEnded?()
     }
 
