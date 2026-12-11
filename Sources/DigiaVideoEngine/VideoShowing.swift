@@ -909,9 +909,16 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// lets the sound go first, so the session mixes again before it plays, and the view shows the
     /// mute, so the user's unmute takes the sound back. Internal for a test.
     func interruptionBegan() {
-        guard let player, failure == nil, !appPaused, player.isAudible, player.hasAudioTrack else { return }
+        guard let player, failure == nil, !appPaused else { return }
         let pausedJustNow = playingPausedAt.map { Date().timeIntervalSince($0) < 1 } ?? false
         guard wantsPlaying || pausedJustNow else { return }
+        // A muted (or silent) video the system paused (AV-05, Scenario 1, e.g. under a host's
+        // non-mixable `.playback`): it goes on playing, still muted; there is no sound to let go
+        // and no mute to report.
+        guard player.isAudible, player.hasAudioTrack else {
+            applyPlaying(true, byUser: false)
+            return
+        }
         // Another app's audio plays now: the video this one silenced stays silent rather than sound over it.
         pool.sound.forgetDisplaced()
         pool.sound.ownWrite { player.setMuted(true) }
