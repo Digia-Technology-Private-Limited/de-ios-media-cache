@@ -111,8 +111,9 @@ extension EngineTests {
             let other = player(.pixelBuffers)
             defer { ending.release(); other.release() }
             for looping in [ending, other] {
-                looping.setLooping(true)
+                // After `replace(item:)`, which resets loop, speed and play intent for the new item.
                 looping.replace(item: rig.item(rig.movieURL()))
+                looping.setLooping(true)
                 looping.play()
             }
             #expect(await waitForPlayback { ending.positionMs > 300 && other.positionMs > 300 }, "both are playing")
@@ -121,6 +122,9 @@ extension EngineTests {
 
             ending.seek(toMillis: 11_800)
 
+            // The seek is asynchronous: until it lands the position still reads near 0 and the
+            // restart check below would pass without the loop ever running.
+            #expect(await waitForPlayback { ending.positionMs > 11_000 }, "the seek landed near the end")
             #expect(await waitForPlayback { ending.positionMs < 2_000 && ending.isPlaying }, "the ended one started over")
             #expect(other.positionMs >= 4_000, "its neighbour carried on from 4 s: \(other.positionMs)")
         }
