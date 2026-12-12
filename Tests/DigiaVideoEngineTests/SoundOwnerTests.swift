@@ -963,48 +963,65 @@ extension EngineTests {
         // if: `DigiaVideoPlayer` takes a level change it did not write inline for someone else's
         // before it settles: the refused video's own unmute-then-mute reads as the user's unmute
         // and takes the sound from the user's owner, which nobody then hears.
+        //
+        // Scenario 3B: a Digia video that owns the sound is paused by the next one to start, and
+        // lets the sound go, so no showing of the pool is ever refused by another one that plays.
+        // The user's owner here is a claimant beside the videos (not on the playback stack), so the
+        // refusal, and the replay this test is about, still happen.
         @Test("a refused video muted by its surface as it starts never takes the user's sound")
         func replayedOwnLevelIsNotTheUsers() async throws {
             let pool = pool()
-            let owner = showing(pool), refused = showing(pool)
-            var ownerTold = 0, refusedTold = 0
-            owner.onMutedByOther = { ownerTold += 1 }
+            let owner = FakeClaimant(pool.sound)
+            #expect(pool.sound.claim(owner, reason: .user))
+            let refused = showing(pool)
+            var refusedTold = 0
             refused.onMutedByOther = { refusedTold += 1 }
-            owner.show(VideoShowingSpec(url: movie, key: "owner", muted: true, volume: 0.01))
-            let ownerPlayer = try #require(owner.player)
-            #expect(await waitUntilEngine { ownerPlayer.avPlayer.timeControlStatus != .paused })
-            owner.show(audible("owner"))
-            #expect(owner.ownsSound)
-            #expect(pool.sound.heldReason == .user)
 
             // The PiP: authored unmuted, refused as it starts; its surface then shows it muted.
             refused.show(audible("refused"))
+            let refusedPlayer = try #require(refused.player)
             #expect(await waitUntilEngine { refusedTold == 1 })
+            #expect(refusedPlayer.avPlayer.isMuted, "refused: the engine mutes it")
             refused.show(VideoShowingSpec(url: movie, key: "refused", muted: true, volume: 0.01))
             _ = await waitUntilEngine(timeout: 1) { false }
 
-            #expect(owner.ownsSound)
-            #expect(ownerTold == 0)
-            #expect(!ownerPlayer.avPlayer.isMuted)
+            #expect(pool.sound.currentOwner === owner, "the user's owner keeps the sound")
+            #expect(pool.sound.heldReason == .user)
+            #expect(owner.taken == 0, "it is never taken from the user's owner")
             #expect(!refused.ownsSound)
-            owner.close(); refused.close()
+            #expect(refusedPlayer.avPlayer.isMuted)
+            #expect(refusedTold == 1)
+            #expect(refusedPlayer.avPlayer.timeControlStatus != .paused, "it plays on, muted")
+            refused.close()
+            pool.sound.release(owner)
         }
 
         // Fails if: `applyPlayState` writes the rate outside `writeRate`: the engine's own resume would
-        // be taken for AVKit's play and claim as the user's, taking the sound from the user's owner.
-        @Test("the engine's own resume is no AVKit play: it is authored and refused by the user's owner")
+        // be taken for AVKit's play and claim as the user's (`userPlay`). Scenario 3B: B's resume
+        // pauses A, which lets its sound go, and B takes it, as authored, never as the user's.
+        @Test("the engine's own resume is no AVKit play: it pauses the user's owner and claims as authored")
         func engineResumeIsNotTheUsers() async throws {
             let pool = pool()
             let (a, b, bPlayer) = try await userOwnsWhileUnmutedPaused(pool)
-            var bTold = 0
+            let aPlayer = try #require(a.player)
+            var aTold = 0, bTold = 0
+            a.onMutedByOther = { aTold += 1 }
             b.onMutedByOther = { bTold += 1 }
 
             b.setPlaying(true)
 
-            #expect(await waitUntilEngine { bTold == 1 })
-            #expect(a.ownsSound)
-            #expect(!b.ownsSound)
-            #expect(bPlayer.avPlayer.isMuted)
+            #expect(await waitUntilEngine { b.ownsSound })
+            // Past `externalSettleDelay`: a resume taken late for AVKit's play would be the user's now.
+            _ = await waitUntilEngine(timeout: 1) { false }
+            #expect(b.ownsSound)
+            #expect(pool.sound.heldReason == .authored, "the engine's own resume is authored, not the user's")
+            #expect(!a.ownsSound)
+            #expect(aPlayer.avPlayer.rate == 0, "Scenario 3B: B's resume pauses A")
+            #expect(a.wantsPlaying, "A is preempted, not paused by the user")
+            #expect(!bPlayer.avPlayer.isMuted)
+            #expect(!aPlayer.avPlayer.isMuted)
+            #expect(aTold == 0)
+            #expect(bTold == 0)
             a.close(); b.close()
         }
 
@@ -1138,23 +1155,37 @@ extension EngineTests {
         }
 
         // Fails if: `syncSound(userAction: byUser && playing)` in `applyPlaying` stops asking again for an owner that
-        // is already playing: an authored owner would stay authored, and the next mount would take the sound.
+        // is already playing: an authored owner would stay authored, and the next authored claim would take the
+        // sound. Scenario 3B: a Digia video mounted next pauses the card instead (it lets the sound go and the
+        // mount takes it, nobody muted), so the authored claim is made by a claimant beside the videos.
         @Test("a play from the controls makes an authored owner the user's")
         func userPlayUpgradesAnAuthoredOwner() async throws {
             let pool = pool()
             let card = showing(pool), mounted = showing(pool)
-            var mountedTold = 0
+            var cardTold = 0, mountedTold = 0
+            card.onMutedByOther = { cardTold += 1 }
             mounted.onMutedByOther = { mountedTold += 1 }
             card.show(audible("card"))
             #expect(await waitUntilEngine { card.ownsSound })
             #expect(pool.sound.heldReason == .authored)
+            let cardPlayer = try #require(card.player)
 
             card.userPlay()
 
             #expect(pool.sound.heldReason == .user)
-            mounted.show(audible("mounted"))
-            #expect(await waitUntilEngine { mountedTold == 1 }, "an authored mount is refused now")
+            let authored = FakeClaimant(pool.sound)
+            #expect(!pool.sound.claim(authored, reason: .authored), "an authored claim is refused now")
             #expect(card.ownsSound)
+            #expect(!cardPlayer.avPlayer.isMuted)
+            #expect(cardTold == 0)
+
+            // Scenario 3B: a mount pauses the card, which lets the sound go; the mount takes it.
+            mounted.show(audible("mounted"))
+            #expect(await waitUntilEngine { mounted.ownsSound })
+            #expect(!card.ownsSound)
+            #expect(cardPlayer.avPlayer.rate == 0, "the card pauses under the mount")
+            #expect(cardTold == 0)
+            #expect(mountedTold == 0)
             card.close(); mounted.close()
         }
 

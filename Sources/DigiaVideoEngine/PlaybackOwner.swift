@@ -49,6 +49,15 @@ public final class PlaybackOwner {
             return
         }
         VideoEngineDebug.log("playback taken: the previous video pauses")
+        // Every claimant below that plays the previous one's player pauses with it (a rail card
+        // whose player a story page took over, then a later page took the playback): each is
+        // preempted, so it resumes when it is on top again instead of taking the pause for its own.
+        if let paused = previous.playbackPlayer {
+            let sharing = stack.compactMap(\.claimant).filter {
+                $0 !== previous && $0 !== claimant && $0.playbackPlayer === paused
+            }
+            for other in sharing { other.playbackPreempted(by: claimant) }
+        }
         previous.playbackPreempted(by: claimant)
     }
 
