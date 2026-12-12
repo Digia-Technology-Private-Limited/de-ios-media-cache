@@ -273,6 +273,12 @@ prepare_work_dir() {
     # Release files may be dirty with --allow-dirty: take the working-tree copies.
     local f
     for f in "${RELEASE_FILES[@]}"; do cp "$f" "$WORK_DIR/$f"; done
+    # The tests look for the Test Kit in a parent directory; make the workspace's visible to the clone.
+    local d=$PWD
+    while [ "$d" != "/" ]; do
+      d=$(dirname "$d")
+      if [ -d "$d/testkit" ]; then ln -s "$d/testkit" "$RUN_DIR/testkit"; break; fi
+    done
   else
     WORK_DIR=$PWD
   fi
