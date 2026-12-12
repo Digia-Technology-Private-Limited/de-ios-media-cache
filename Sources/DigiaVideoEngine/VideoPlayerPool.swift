@@ -141,6 +141,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
     public let maxPlayers: Int
     /// Which video makes sound (at most one). The showings claim and release it.
     public let sound: SoundOwner
+    /// Which video plays (Scenario 3B): the latest to start; the ones below it pause and resume.
+    public let playback = PlaybackOwner()
     let soundSession: SoundSession
     /// Called on every `replaceForDecoderBusy`, with the players alive at that moment (held and
     /// free) and whether another holder's player was taken; the SDK reports it as health.
@@ -183,10 +185,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
             ((item.asset as? AVURLAsset)?.resourceLoader.delegate as? MediaResourceLoader)?.cancelLoading(for: item)
         },
         makePlayer: @escaping @MainActor (AVPlayerItem) -> DigiaVideoPlayer = { DigiaVideoPlayer(player: AVPlayer(playerItem: $0)) },
-        log: @escaping @MainActor (String) -> Void = { _ in }
+        log: @escaping @MainActor (String) -> Void = { _ in },
+        soundSessionPort: SoundSessionPort? = nil
     ) {
         self.maxPlayers = max(1, maxPlayers)
-        let session = SoundSession()
+        let session = SoundSession(port: soundSessionPort)
         soundSession = session
         sound = SoundOwner(onOwnerChanged: { session.ownerChanged(hasOwner: $0) })
         self.onDecoderBusy = onDecoderBusy
@@ -425,6 +428,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
         free.removeAll()
         evictedResume.removeAll()
         sound.releaseAll()
+        playback.releaseAll()
         VideoEngineDebug.log("pool release: every player destroyed")
     }
 
