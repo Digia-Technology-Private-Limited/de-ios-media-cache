@@ -185,10 +185,11 @@ public final class VideoPlayerPool: @unchecked Sendable {
             ((item.asset as? AVURLAsset)?.resourceLoader.delegate as? MediaResourceLoader)?.cancelLoading(for: item)
         },
         makePlayer: @escaping @MainActor (AVPlayerItem) -> DigiaVideoPlayer = { DigiaVideoPlayer(player: AVPlayer(playerItem: $0)) },
-        log: @escaping @MainActor (String) -> Void = { _ in }
+        log: @escaping @MainActor (String) -> Void = { _ in },
+        soundSessionPort: SoundSessionPort? = nil
     ) {
         self.maxPlayers = max(1, maxPlayers)
-        let session = SoundSession()
+        let session = SoundSession(port: soundSessionPort)
         soundSession = session
         sound = SoundOwner(onOwnerChanged: { session.ownerChanged(hasOwner: $0) })
         self.onDecoderBusy = onDecoderBusy

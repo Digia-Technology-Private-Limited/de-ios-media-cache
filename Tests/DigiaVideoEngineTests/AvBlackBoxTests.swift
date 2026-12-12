@@ -5,19 +5,33 @@ import DigiaVideoEngine // STRICT BLACK-BOX: plain import ONLY, NEVER @testable 
 
 extension EngineTests {
     /// Strict black-box Tier 1 tests for `de-ios-media-cache` covering BOTH:
-    /// - Round 1 (AV-04, AV-05, AV-19) — expected GREEN on `feat/av-playback-lifecycle-fixes`
-    ///   (Note: AV-03 requires a public `SoundSession` / `isOtherAudioPlaying` injection hook; see TEST_HOOKS_NEEDED.md)
+    /// - Round 1 (AV-03, AV-04, AV-05, AV-19) — expected GREEN on `feat/av-playback-lifecycle-fixes`
     /// - Round 2 (R-02A, R-02B, R-15, R-16, R-17, R-18) — expected RED (TDD red phase)
     ///
     /// Uses ONLY `public` DigiaVideoEngine APIs and public AVFoundation notifications.
     @MainActor
     @Suite("AV Black-Box Tests (R1 + R2)", .tags(.media, .unit))
     struct AvBlackBoxTests {
+        private final class FakeSoundSessionPort: SoundSessionPort {
+            var isOtherAudioPlaying: Bool
+            private(set) var prepareAmbientCalls = 0
+            private(set) var activatePlaybackCalls = 0
+            private(set) var deactivatePlaybackCalls = 0
+
+            init(isOtherAudioPlaying: Bool) {
+                self.isOtherAudioPlaying = isOtherAudioPlaying
+            }
+
+            func prepareAmbient() { prepareAmbientCalls += 1 }
+            func activatePlayback() { activatePlaybackCalls += 1 }
+            func deactivatePlayback() { deactivatePlaybackCalls += 1 }
+        }
+
         private let movie = EngineTestkit.workspaceURL()?
             .appendingPathComponent("testkit/mock-server/assets/movie.mp4").absoluteString ?? ""
 
-        private func makePool(size: Int = 4) -> VideoPlayerPool {
-            VideoPlayerPool(maxPlayers: size, makeItem: { AVPlayerItem(url: $0) })
+        private func makePool(size: Int = 4, soundSessionPort: SoundSessionPort? = nil) -> VideoPlayerPool {
+            VideoPlayerPool(maxPlayers: size, makeItem: { AVPlayerItem(url: $0) }, soundSessionPort: soundSessionPort)
         }
 
         private func postInterruptionBegan() {
@@ -43,6 +57,36 @@ extension EngineTests {
         // =====================================================================
         // ROUND 1 (GREEN baseline on feat/av-playback-lifecycle-fixes)
         // =====================================================================
+
+        @Test("AV-03: external audio active stays ambient, starts muted, plays on, fires onMutedByOther; explicit user unmute activates playback", .enabled(if: testkitAvailable, testkitSkipReason))
+        func av03_externalAudioActive_staysAmbientAndStartsMuted() async throws {
+            let port = FakeSoundSessionPort(isOtherAudioPlaying: true)
+            let pool = makePool(soundSessionPort: port)
+            let a = VideoShowing(pool: pool, spinnerDelay: 10)
+            defer { a.close() }
+
+            var mutedCallbacks = 0
+            a.onMutedByOther = { mutedCallbacks += 1 }
+
+            a.show(VideoShowingSpec(url: movie, key: "a", priority: .onScreen, loop: true, muted: false, autoplay: true))
+            let player = try #require(a.player)
+            #expect(await waitUntilEngine(timeout: 5) { mutedCallbacks == 1 && player.avPlayer.timeControlStatus == .playing })
+
+            #expect(port.prepareAmbientCalls == 1, "AV-03: First borrow must prepare ambient audio session")
+            #expect(port.activatePlaybackCalls == 0, "AV-03: Must NOT activate exclusive .playback while external audio is playing")
+            #expect(!pool.sound.hasOwner, "AV-03: SoundOwner must remain unclaimed while external audio is active")
+            #expect(player.avPlayer.isMuted, "AV-03: Autoplay video must start muted")
+            #expect(player.avPlayer.timeControlStatus == .playing, "AV-03: Video must continue playing muted")
+            #expect(mutedCallbacks == 1, "AV-03: onMutedByOther must fire once to sync mute UI")
+
+            // Explicit user unmute takes audio session.
+            player.setMuted(false)
+            #expect(await waitUntilEngine(timeout: 2) { pool.sound.hasOwner && port.activatePlaybackCalls == 1 })
+            #expect(!player.avPlayer.isMuted, "AV-03: Explicit user unmute must unmute player")
+
+            a.close()
+            #expect(port.deactivatePlaybackCalls == 1, "AV-03: Closing audible video must deactivate playback session")
+        }
 
         @Test("AV-04: interruptionBegan mutes audible video and interruptionEnded(.shouldResume) does NOT auto-unmute", .enabled(if: testkitAvailable, testkitSkipReason))
         func av04_interruptionBeganAndEndedDoesNotAutoUnmute() async throws {
