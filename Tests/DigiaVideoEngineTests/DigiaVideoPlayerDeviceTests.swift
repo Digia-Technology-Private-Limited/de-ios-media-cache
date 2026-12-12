@@ -461,8 +461,11 @@ extension EngineTests {
             var failures: [VideoShowingFailure] = []
             broken.onFailure = { failures.append($0) }
 
-            broken.show(VideoShowingSpec(url: try rig.resourceURL("yuv444.mp4").absoluteString, key: "broken"))
+            // Scenario 3B: the later video plays and the earlier one waits under it. The broken one
+            // is shown last, so it plays (and its clock runs) at once; its failure lets the playback
+            // go, and the good one resumes and plays on with no failure of its own.
             good.show(VideoShowingSpec(url: rig.movieURL().absoluteString, key: "good"))
+            broken.show(VideoShowingSpec(url: try rig.resourceURL("yuv444.mp4").absoluteString, key: "broken"))
 
             #expect(await waitForPlayback { !failures.isEmpty })
             #expect(failures == [.player(.decode)])
