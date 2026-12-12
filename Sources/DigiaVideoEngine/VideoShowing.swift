@@ -373,7 +373,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         // A pause lets the playback go: the video it preempted resumes (Scenario 3B). Only now,
         // once this player is paused and its sound let go, so the one below takes the sound
         // freely instead of taking it from this one, which would mute it and tell it (R-15).
-        if !playing { releasePlayback() }
+        // Not while another showing of this very player is on the stack (a story page held to
+        // pause over the rail card it took the player from): the page keeps the playback, paused,
+        // so the card neither takes the pause for its own nor plays the page's player again. The
+        // card resumes once the page lets the player go (R-17).
+        if !playing, !holdsPlaybackForPeer { releasePlayback() }
     }
 
     /// Plays or pauses the held player as `applyPlaying` asks.
@@ -413,7 +417,9 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             let resume = resumeWhenActive
             resumeWhenActive = false
             // Only this video resumes: backgrounding never handed the playback on (Scenario 3B).
-            if resume { applyPlaying(true, byUser: false) }
+            // Not a player another showing of it drives (a rail card under its story page): that
+            // one resumes it, or keeps it paused (R-17).
+            if resume, !playerDrivenByAnother { applyPlaying(true, byUser: false) }
         }
     }
 
@@ -822,6 +828,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     /// Takes the playback focus: the video playing before pauses, unless it plays this very player.
     private func claimPlayback() {
+        // A closed or failed showing plays nothing: on top, it would pause the video below for good.
+        guard spec != nil, failure == nil else { return }
         pausedByPreemption = false
         pool.playback.claim(playbackClaim)
     }
@@ -839,6 +847,14 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         return owner.playbackPlayer === player
     }
 
+    /// This showing holds the playback and another showing of its very player is on the stack
+    /// below it (a story page over the rail card it took the player from): paused, it keeps the
+    /// playback, so the player stays its own until it closes, fails or gives the player up (R-17).
+    private var holdsPlaybackForPeer: Bool {
+        guard spec != nil, failure == nil, let player, pool.playback.currentOwner === playbackClaim else { return false }
+        return pool.playback.isShared(player, besides: playbackClaim)
+    }
+
     /// A later video took the playback: pause, still meaning to play, and let the sound go.
     private func playbackPreempted() {
         pausedByPreemption = true
@@ -850,7 +866,26 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     /// The video above let go: play again where this one paused. False when it cannot play.
     private func playbackResumed() -> Bool {
-        guard pausedByPreemption else { return wantsPlaying && failure == nil }
+        guard pausedByPreemption else {
+            // Never preempted: the showing above it played this very player (a rail card under the
+            // story page that took it over), and paused it or gave it up. This one plays it again.
+            guard wantsPlaying, failure == nil else { return false }
+            if appPaused {
+                resumeWhenActive = player != nil
+                return true
+            }
+            if let player, !seekPending, player.avPlayer.timeControlStatus == .paused,
+               !VideoPlayerPool.isFinished(player.avPlayer) {
+                applyPlaying(true, byUser: false)
+            }
+            return true
+        }
+        // A story page paused over the rail card it took the player from keeps the playback,
+        // paused, once the video above lets go: the card must not play the page's player (R-17).
+        if !wantsPlaying, holdsPlaybackForPeer {
+            pausedByPreemption = false
+            return true
+        }
         guard wantsPlaying, failure == nil, player != nil || lostPlayer else {
             pausedByPreemption = false
             return false
@@ -903,7 +938,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     public func videoPlayerDidEnd(_ player: DigiaVideoPlayer) {
         guard player === self.player else { return }
         syncSound()
-        if spec?.loop != true { releasePlayback() }
+        if spec?.loop != true {
+            // The end is no pause the interruption made: its end must not play the video again.
+            interrupted = false
+            releasePlayback()
+        }
         onEnded?()
     }
 
@@ -1012,7 +1051,11 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// lets the sound go first, so the session mixes again before it plays, and the view shows the
     /// mute, so the user's unmute takes the sound back. Internal for a test.
     func interruptionBegan() {
-        guard let player, failure == nil, !appPaused else { return }
+        // A video preempted by a later one (Scenario 3B) is paused and plays no sound: nothing to
+        // mute or report, as `interruptionEnded` has nothing to resume for it.
+        // Nor one whose player another showing of it drives (a rail card under its story page):
+        // that showing answers the interruption for the player (R-17).
+        guard let player, failure == nil, !appPaused, !pausedByPreemption, !playerDrivenByAnother else { return }
         let pausedJustNow = playingPausedAt.map { Date().timeIntervalSince($0) < 1 } ?? false
         guard wantsPlaying || pausedJustNow else { return }
         // Until it ends, a pause the system makes is not the user's (R-18).
@@ -1041,7 +1084,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     func interruptionEnded(shouldResume: Bool) {
         guard interrupted else { return }
         interrupted = false
-        guard wantsPlaying, player != nil, failure == nil, !appPaused, !pausedByPreemption else { return }
+        guard wantsPlaying, player != nil, failure == nil, !appPaused, !pausedByPreemption,
+              !playerDrivenByAnother else { return }
         applyPlaying(true, byUser: false)
     }
 

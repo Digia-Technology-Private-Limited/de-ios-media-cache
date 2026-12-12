@@ -415,10 +415,11 @@ extension EngineTests {
             first.close(); second.close()
         }
 
-        // Fails if: the `.authored`/`.user` refusal is lost (`claim`), or the refusal stops muting the
-        // player and calling `onMutedByOther` (`syncSound`).
-        // Scenario 3B: the mount pauses the page, which lets the user's sound go; the mount, refused
-        // as it started, is handed the sound back (`soundReturned`) and plays audible.
+        // Fails if: the mount stops claiming the playback before it syncs its sound (R-16,
+        // `attemptBorrow(claiming:)`), or a preempted owner stops letting the sound go
+        // (`playbackPreempted`): the user's owner would refuse the authored mount, which would be
+        // muted and told. Scenario 3B: the mount pauses the page first, which lets the user's sound
+        // go; the mount then takes it freely, and nobody is muted or told.
         @Test("an authored unmuted mount over the user's owner pauses it and ends up with the sound")
         func authoredMountRefusedWhileUserOwns() async throws {
             let pool = pool()
@@ -436,6 +437,7 @@ extension EngineTests {
             #expect(!page.ownsSound)
             #expect(page.player?.avPlayer.rate == 0, "the page is paused under the mount")
             #expect(pageTold == 0)
+            #expect(mountedTold == 0, "never refused, so never muted")
             page.close(); mounted.close()
         }
 
@@ -523,14 +525,18 @@ extension EngineTests {
             let video = showing(pool)
             var told = 0
             video.onMutedByOther = { told += 1 }
-            video.show(VideoShowingSpec(url: movie, key: "m", muted: true, volume: 0.01))
+            // Looping, so the movie's end never reads as a pause while the test waits.
+            video.show(VideoShowingSpec(url: movie, key: "m", loop: true, muted: true, volume: 0.01))
             let player = try #require(await waitForPlayer(video))
-            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused })
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus == .playing })
             player.avPlayer.pause()  // the system's pause on interruption
 
             video.interruptionBegan()
 
-            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus != .paused }, "it plays on")
+            #expect(await waitUntilEngine { player.avPlayer.timeControlStatus == .playing }, "it plays on")
+            // Let the player's own late echo of the pause settle while the interruption still holds,
+            // so it is never taken for the user's after it ends.
+            _ = await waitUntilEngine(timeout: 0.3) { false }
             #expect(video.wantsPlaying)
             #expect(player.avPlayer.isMuted)
             #expect(told == 0)
@@ -1026,8 +1032,10 @@ extension EngineTests {
         }
 
         // Fails if: `soundTurnedOn` in `show` stops seeing muted true to false, or is not passed to
-        // `syncSound(userAction:)`: the claim would be authored and refused by the page, the card muted again.
-        @Test("a spec update that turns the sound on is the user's choice and takes the sound from a story page")
+        // `syncSound(userAction:)`: the claim would be authored, not the user's, so a story page's
+        // claim could take it. Scenario 3B: a story page pauses the card instead of refusing it, so
+        // the reason the sound is held for is what this checks.
+        @Test("a spec update that turns the sound on is the user's choice")
         func unmutingUpdateIsTheUsers() async throws {
             let pool = pool()
             let card = showing(pool)
