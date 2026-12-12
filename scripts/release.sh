@@ -184,6 +184,23 @@ find_spec_repo() {
   echo "    Spec repo: $SPEC_REPO"
 }
 
+# As in the core scripts: the changelog may carry uncommitted edits (the release commit takes
+# them), but nothing else may be changed, staged or untracked, and the version file must match HEAD.
+assert_no_unrelated_changes() {
+  local path
+  [ "$ALLOW_DIRTY" -eq 0 ] || { echo "    --allow-dirty: skipping clean worktree checks." >&2; return 0; }
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case " ${RELEASE_FILES[*]} " in *" $path "*) ;; *) fail "Tracked change '$path' is outside the release files. Commit, stash or restore it first." ;; esac
+  done < <(git diff --name-only HEAD --; git diff --cached --name-only --)
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    fail "Untracked path '$path' could contaminate the release. Commit, ignore or remove it first."
+  done < <(git ls-files --others --exclude-standard)
+  git diff --quiet HEAD -- "$PODSPEC" \
+    || fail "$PODSPEC has local changes. It must match HEAD; run: git checkout -- $PODSPEC"
+}
+
 validate_preflight() {
   local cmd path remote_head remote_tags latest top_section origin_url
   for cmd in awk cp curl git gh grep pod ruby sed mktemp xcodebuild xcrun; do
@@ -204,10 +221,7 @@ validate_preflight() {
   for path in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     [ ! -e "$(git rev-parse --git-path "$path")" ] || fail "A git operation is in progress ($path)."
   done
-  if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
-    git status --short >&2
-    fail "Working tree is not clean."
-  fi
+  assert_no_unrelated_changes
 
   git show "HEAD:$PODSPEC" > "$RUN_DIR/head.podspec"
   BASE_VERSION=$(podspec_version "$RUN_DIR/head.podspec")
