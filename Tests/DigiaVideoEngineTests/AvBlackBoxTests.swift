@@ -4,13 +4,14 @@ import Testing
 import DigiaVideoEngine // STRICT BLACK-BOX: plain import ONLY, NEVER @testable import!
 
 extension EngineTests {
-    /// Strict black-box Tier 1 tests for `de-ios-media-cache` covering BOTH:
-    /// - Round 1 (AV-03, AV-04, AV-05, AV-19) — expected GREEN on `feat/av-playback-lifecycle-fixes`
-    /// - Round 2 (R-02A, R-02B, R-15, R-16, R-17, R-18) — expected RED (TDD red phase)
+    /// Strict black-box Tier 1 tests for `de-ios-media-cache`, all expected GREEN:
+    /// - Round 1 (AV-03, AV-04, AV-05, AV-19)
+    /// - Round 2 (R-02A, R-02B, R-15, R-16, R-17, R-18), fixed in the R2 stabilization
+    /// - Round 3 (R3-M1, R3-M2, R3-M3a, R3-M3b), fixed in the R3 polish pass
     ///
     /// Uses ONLY `public` DigiaVideoEngine APIs and public AVFoundation notifications.
     @MainActor
-    @Suite("AV Black-Box Tests (R1 + R2)", .tags(.media, .unit))
+    @Suite("AV Black-Box Tests (R1 + R2 + R3)", .tags(.media, .unit))
     struct AvBlackBoxTests {
         private final class FakeSoundSessionPort: SoundSessionPort {
             var isOtherAudioPlaying: Bool
@@ -55,7 +56,7 @@ extension EngineTests {
         }
 
         // =====================================================================
-        // ROUND 1 (GREEN baseline on feat/av-playback-lifecycle-fixes)
+        // ROUND 1
         // =====================================================================
 
         @Test("AV-03: external audio active stays ambient, starts muted, plays on, fires onMutedByOther; explicit user unmute activates playback", .enabled(if: testkitAvailable, testkitSkipReason))
@@ -158,7 +159,7 @@ extension EngineTests {
         }
 
         // =====================================================================
-        // ROUND 2 (RED phase regressions on unmodified feat/av-playback-lifecycle-fixes)
+        // ROUND 2 (regressions fixed in the R2 stabilization)
         // =====================================================================
 
         @Test("R-02A: network stall recovery on B must not pop B off PlaybackOwner and resume A", .enabled(if: testkitAvailable, testkitSkipReason))
@@ -322,6 +323,182 @@ extension EngineTests {
                 "R-18: Muted video paused by hard OS interruption must resume when interruption ends"
             )
             #expect(player.avPlayer.isMuted, "R-18: Video must remain muted after interruption ends")
+        }
+
+        // =====================================================================
+        // ROUND 3 (regressions fixed in the R3 polish pass)
+        // =====================================================================
+
+        @Test("R3-M1: an unmuted video preempted under B is not muted nor told onMutedByOther when an interruption begins", .enabled(if: testkitAvailable, testkitSkipReason))
+        func r3m1_preemptedVideoIgnoresInterruptionBegan() async throws {
+            let pool = makePool()
+            let a = VideoShowing(pool: pool, spinnerDelay: 10)
+            let b = VideoShowing(pool: pool, spinnerDelay: 10)
+            defer { b.close(); a.close() }
+
+            var aMutedCount = 0
+            a.onMutedByOther = { aMutedCount += 1 }
+
+            a.show(VideoShowingSpec(url: movie, key: "a", priority: .onScreen, loop: true, muted: false, autoplay: true))
+            let aPlayer = try #require(a.player)
+            #expect(await waitUntilEngine(timeout: 5) { pool.sound.hasOwner && aPlayer.avPlayer.timeControlStatus == .playing })
+
+            b.show(VideoShowingSpec(url: movie, key: "b", priority: .onScreen, loop: true, muted: true, autoplay: true))
+            let bPlayer = try #require(b.player)
+            #expect(await waitUntilEngine(timeout: 5) { bPlayer.avPlayer.timeControlStatus == .playing })
+            #expect(aPlayer.avPlayer.timeControlStatus == .paused, "A is preempted under B")
+            #expect(a.state == .paused(aPlayer))
+            aMutedCount = 0
+
+            postInterruptionBegan()
+            _ = await waitUntilEngine(timeout: 0.5) { aMutedCount > 0 }
+
+            #expect(aMutedCount == 0, "R3-M1: A preempted under B must not receive onMutedByOther when an interruption begins")
+            #expect(!aPlayer.avPlayer.isMuted, "R3-M1: A preempted under B must keep its level for its resume")
+            #expect(aPlayer.avPlayer.timeControlStatus == .paused, "R3-M1: A stays paused under B")
+            #expect(bPlayer.avPlayer.timeControlStatus == .playing, "B, muted, plays on through the interruption")
+
+            postInterruptionEnded(shouldResume: true)
+            _ = await waitUntilEngine(timeout: 0.3) { aMutedCount > 0 }
+            #expect(aMutedCount == 0)
+            #expect(aPlayer.avPlayer.timeControlStatus == .paused, "A stays paused under B after the interruption ends")
+        }
+
+        @Test("R3-M2: a failed or closed showing asked to play does not take the playback from the video playing", .enabled(if: testkitAvailable, testkitSkipReason))
+        func r3m2_failedOrClosedShowingDoesNotPreempt() async throws {
+            let pool = makePool()
+            let a = VideoShowing(pool: pool, spinnerDelay: 10)
+            let failed = VideoShowing(pool: pool, spinnerDelay: 10)
+            let closed = VideoShowing(pool: pool, spinnerDelay: 10)
+            defer { closed.close(); failed.close(); a.close() }
+
+            a.show(VideoShowingSpec(url: movie, key: "a", priority: .onScreen, loop: true, muted: true, autoplay: true))
+            let aPlayer = try #require(a.player)
+            #expect(await waitUntilEngine(timeout: 5) { aPlayer.avPlayer.timeControlStatus == .playing })
+
+            // A showing that failed (an unusable URL fails at once, with no borrow).
+            var failures = 0
+            failed.onFailure = { _ in failures += 1 }
+            failed.show(VideoShowingSpec(url: "not a url", key: "failed", priority: .onScreen, muted: true, autoplay: false))
+            #expect(failed.state == .failed(.invalidURL))
+            #expect(failures == 1)
+
+            failed.setPlaying(true)
+            failed.userPlay()
+            _ = await waitUntilEngine(timeout: 0.5) { aPlayer.avPlayer.timeControlStatus == .paused }
+            #expect(aPlayer.avPlayer.timeControlStatus == .playing, "R3-M2: a failed showing's play must not preempt A")
+            #expect(a.state == .playing(aPlayer))
+
+            // A showing that closed.
+            closed.show(VideoShowingSpec(url: movie, key: "closed", priority: .onScreen, loop: true, muted: true, autoplay: false))
+            closed.close()
+            #expect(closed.player == nil)
+
+            closed.setPlaying(true)
+            closed.userPlay()
+            _ = await waitUntilEngine(timeout: 0.5) { aPlayer.avPlayer.timeControlStatus == .paused }
+            #expect(aPlayer.avPlayer.timeControlStatus == .playing, "R3-M2: a closed showing's play must not preempt A")
+            #expect(a.state == .playing(aPlayer))
+            #expect(closed.player == nil, "a closed showing borrows nothing")
+
+            // A later real video still preempts A, and its close still resumes A: nothing stale sits above.
+            let b = VideoShowing(pool: pool, spinnerDelay: 10)
+            defer { b.close() }
+            b.show(VideoShowingSpec(url: movie, key: "b", priority: .onScreen, loop: true, muted: true, autoplay: true))
+            let bPlayer = try #require(b.player)
+            #expect(await waitUntilEngine(timeout: 5) { bPlayer.avPlayer.timeControlStatus == .playing && aPlayer.avPlayer.timeControlStatus == .paused })
+            b.close()
+            #expect(
+                await waitUntilEngine(timeout: 2) { aPlayer.avPlayer.timeControlStatus == .playing },
+                "R3-M2: A resumes when B closes"
+            )
+        }
+
+        @Test("R3-M3a: story page hold-to-pause, play, page 2, swipe back, pause again, close: railCard resumes", .enabled(if: testkitAvailable, testkitSkipReason))
+        func r3m3a_samePlayerPeerPauseSwipeBackAndCloseResumesRailCard() async throws {
+            let pool = makePool()
+            let railCard = VideoShowing(pool: pool, spinnerDelay: 10)
+            let storyPage1 = VideoShowing(pool: pool, spinnerDelay: 10)
+            let storyPage2 = VideoShowing(pool: pool, spinnerDelay: 10)
+            defer { storyPage2.close(); storyPage1.close(); railCard.close() }
+
+            railCard.show(VideoShowingSpec(url: movie, key: "story1", priority: .onScreen, loop: true, muted: true, autoplay: true))
+            let sharedPlayer = try #require(railCard.player)
+            #expect(await waitUntilEngine(timeout: 5) { sharedPlayer.avPlayer.timeControlStatus == .playing })
+
+            storyPage1.show(VideoShowingSpec(url: movie, key: "story1", priority: .viewerPage, loop: true, muted: false, autoplay: true))
+            #expect(storyPage1.player === sharedPlayer, "the story page takes the rail card's player over")
+            #expect(await waitUntilEngine(timeout: 5) { sharedPlayer.avPlayer.timeControlStatus == .playing })
+
+            // Hold to pause on page 1.
+            storyPage1.setPlaying(false)
+            // Let the rail card's rate observer hear the pause.
+            _ = await waitUntilEngine(timeout: 0.5) { sharedPlayer.avPlayer.timeControlStatus == .playing }
+            #expect(sharedPlayer.avPlayer.timeControlStatus == .paused, "R3-M3: page 1 stays paused while held")
+            #expect(storyPage1.state == .paused(sharedPlayer))
+
+            // Release: page 1 plays again.
+            storyPage1.setPlaying(true)
+            #expect(await waitUntilEngine(timeout: 2) { sharedPlayer.avPlayer.timeControlStatus == .playing })
+
+            // Swipe to page 2.
+            storyPage2.show(VideoShowingSpec(url: movie, key: "story2", priority: .viewerPage, loop: true, muted: false, autoplay: true))
+            let page2Player = try #require(storyPage2.player)
+            #expect(await waitUntilEngine(timeout: 5) { page2Player.avPlayer.timeControlStatus == .playing })
+            #expect(sharedPlayer.avPlayer.timeControlStatus == .paused, "page 1 and the rail card pause under page 2")
+
+            // Swipe back to page 1, then hold to pause it again.
+            storyPage1.setPlaying(true)
+            storyPage2.setPlaying(false)
+            #expect(await waitUntilEngine(timeout: 2) { sharedPlayer.avPlayer.timeControlStatus == .playing })
+            #expect(await waitUntilEngine(timeout: 2) { page2Player.avPlayer.timeControlStatus == .paused })
+            storyPage1.setPlaying(false)
+            _ = await waitUntilEngine(timeout: 0.5) { sharedPlayer.avPlayer.timeControlStatus == .playing }
+            #expect(
+                sharedPlayer.avPlayer.timeControlStatus == .paused,
+                "R3-M3: page 1, open and paused, must not be played again under the user's hold by the rail card"
+            )
+            #expect(page2Player.avPlayer.timeControlStatus == .paused, "page 2, left, stays paused")
+
+            // Close the story viewer.
+            storyPage2.close()
+            storyPage1.close()
+            #expect(
+                await waitUntilEngine(timeout: 2) { sharedPlayer.avPlayer.timeControlStatus == .playing },
+                "R3-M3: railCard must resume after StoryViewer closes (its wantsPlaying was not taken by page 1's pause)"
+            )
+            #expect(railCard.state == .playing(sharedPlayer), "R3-M3: railCard.state must return to .playing")
+            // It stays playing: no late rate event turns it off.
+            _ = await waitUntilEngine(timeout: 0.3) { sharedPlayer.avPlayer.timeControlStatus == .paused }
+            #expect(railCard.state == .playing(sharedPlayer))
+        }
+
+        @Test("R3-M3b: story page userPause then close resumes the railCard it took the player from", .enabled(if: testkitAvailable, testkitSkipReason))
+        func r3m3b_samePlayerPeerUserPauseThenCloseResumesRailCard() async throws {
+            let pool = makePool()
+            let railCard = VideoShowing(pool: pool, spinnerDelay: 10)
+            let storyPage1 = VideoShowing(pool: pool, spinnerDelay: 10)
+            defer { storyPage1.close(); railCard.close() }
+
+            railCard.show(VideoShowingSpec(url: movie, key: "story1", priority: .onScreen, loop: true, muted: true, autoplay: true))
+            let sharedPlayer = try #require(railCard.player)
+            #expect(await waitUntilEngine(timeout: 5) { sharedPlayer.avPlayer.timeControlStatus == .playing })
+
+            storyPage1.show(VideoShowingSpec(url: movie, key: "story1", priority: .viewerPage, loop: true, muted: false, autoplay: true))
+            #expect(storyPage1.player === sharedPlayer)
+            #expect(await waitUntilEngine(timeout: 5) { sharedPlayer.avPlayer.timeControlStatus == .playing })
+
+            storyPage1.userPause()
+            _ = await waitUntilEngine(timeout: 0.5) { sharedPlayer.avPlayer.timeControlStatus == .playing }
+            #expect(sharedPlayer.avPlayer.timeControlStatus == .paused, "page 1 stays paused while open")
+            #expect(storyPage1.state == .paused(sharedPlayer))
+
+            storyPage1.close()
+            #expect(
+                await waitUntilEngine(timeout: 2) { sharedPlayer.avPlayer.timeControlStatus == .playing },
+                "R3-M3: railCard must resume when the paused story page closes"
+            )
+            #expect(railCard.state == .playing(sharedPlayer), "R3-M3: railCard.state must return to .playing")
         }
     }
 }

@@ -35,6 +35,13 @@ public final class PlaybackOwner {
         return stack.contains { $0.claimant === claimant }
     }
 
+    /// Whether a claimant other than `claimant` on the stack plays `player` (a rail card and the
+    /// story page that took its player over).
+    func isShared(_ player: DigiaVideoPlayer, besides claimant: PlaybackClaimant) -> Bool {
+        prune()
+        return stack.contains { $0.claimant !== claimant && $0.claimant?.playbackPlayer === player }
+    }
+
     /// `claimant` starts playing: it goes on top, and the previous top pauses, unless it plays the
     /// very same player.
     public func claim(_ claimant: PlaybackClaimant) {
