@@ -8,7 +8,11 @@ let package = Package(
         .library(name: "DigiaVideoEngine", targets: ["DigiaVideoEngine"]),
     ],
     targets: [
-        .target(name: "DigiaVideoEngine", path: "Sources/DigiaVideoEngine"),
+        .target(
+            name: "DigiaVideoEngine",
+            path: "Sources/DigiaVideoEngine",
+            resources: [.copy("PrivacyInfo.xcprivacy")]
+        ),
         .testTarget(
             name: "DigiaVideoEngineTests",
             dependencies: ["DigiaVideoEngine"],

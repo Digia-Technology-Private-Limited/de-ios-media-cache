@@ -12,4 +12,6 @@ Pod::Spec.new do |s|
   s.ios.deployment_target = '15.0'
   s.swift_version    = '6.0'
   s.source_files     = 'Sources/DigiaVideoEngine/**/*.swift'
+  # Declares the required-reason APIs the engine calls (file timestamps, system uptime).
+  s.resource_bundles = { 'DigiaVideoEngine_privacy' => ['Sources/DigiaVideoEngine/PrivacyInfo.xcprivacy'] }
 end
