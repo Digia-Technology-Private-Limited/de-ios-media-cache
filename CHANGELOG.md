@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.1] - 2026-12-14
+
+### Bug Fixes
+
+- Added a privacy manifest declaring the engine's file timestamp and system uptime use, so App Store uploads are not flagged.
+
 ## [1.0.0] - 2026-12-12
 
 ### New Features
