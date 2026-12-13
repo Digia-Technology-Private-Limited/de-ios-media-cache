@@ -15,13 +15,12 @@ export PAGER=cat GIT_PAGER=cat GH_PAGER=cat EDITOR=true VISUAL=true GIT_EDITOR=t
 #   ./scripts/release.sh --no-commit 0.1.0   # bump + test + lint here, then stop
 #   ./scripts/release.sh 0.1.0               # the real thing
 #
-# Live mode commits and pushes the release files, pushes the tag video-engine-<version>
-# (the tag DigiaVideoEngine.podspec points at), creates a GitHub Release and pushes the
-# podspec to the Digia spec repo. None of that can be undone.
+# Live mode commits and pushes the release files, pushes two tags on the release commit:
+# video-engine-<version> (the tag DigiaVideoEngine.podspec points at) and the plain SemVer tag
+# <version>, which is what a SwiftPM `from: "<version>"` dependency resolves. It then creates a
+# GitHub Release and pushes the podspec to the Digia spec repo. None of that can be undone.
 #
-# CocoaPods trunk went read-only on 2026-12-02, so it is not used. The old 1.0.0 tag in this
-# repo belongs to the extracted DigiaMediaCache package; release tags carry the prefix so
-# they never compete with it.
+# CocoaPods trunk went read-only on 2026-12-02, so it is not used.
 
 readonly EXPECTED_BRANCH="${RELEASE_BRANCH:-main}"
 readonly COMPONENT="Digia Engage Video Engine (iOS)"
@@ -54,7 +53,7 @@ CURRENT_STEP="Startup"
 NEXT_STEP="Fix the reported problem and rerun the release command."
 
 usage() {
-  sed -n '/^# Usage:/,/^# None of that/p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '/^# Usage:/,/^# GitHub Release and pushes/p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Flags:
@@ -242,8 +241,10 @@ validate_preflight() {
   fi
 
   git show-ref --verify --quiet "refs/tags/$TAG_PREFIX$VERSION" && fail "Local tag $TAG_PREFIX$VERSION already exists."
+  git show-ref --verify --quiet "refs/tags/$VERSION" && fail "Local tag $VERSION (the SwiftPM tag) already exists."
   remote_tags=$(git ls-remote --tags --refs origin)
   grep -q "refs/tags/$TAG_PREFIX$VERSION\$" <<< "$remote_tags" && fail "Remote tag $TAG_PREFIX$VERSION already exists."
+  grep -q "refs/tags/$VERSION\$" <<< "$remote_tags" && fail "Remote tag $VERSION (the SwiftPM tag) already exists."
   latest=$(greatest_remote_version "$remote_tags")
   if [ -n "$latest" ]; then
     echo "    Latest released tag: $TAG_PREFIX$latest"
@@ -375,10 +376,13 @@ push_release_commit() {
 }
 
 create_and_push_tag() {
-  git tag "$TAG_PREFIX$VERSION" "$RELEASE_COMMIT"
-  git push origin "refs/tags/$TAG_PREFIX$VERSION"
-  [ "$(git ls-remote origin "refs/tags/$TAG_PREFIX$VERSION" | awk '{print $1}')" = "$RELEASE_COMMIT" ] \
-    || fail "Remote tag $TAG_PREFIX$VERSION does not point at $RELEASE_COMMIT."
+  local tag
+  for tag in "$TAG_PREFIX$VERSION" "$VERSION"; do
+    git tag "$tag" "$RELEASE_COMMIT"
+    git push origin "refs/tags/$tag"
+    [ "$(git ls-remote origin "refs/tags/$tag" | awk '{print $1}')" = "$RELEASE_COMMIT" ] \
+      || fail "Remote tag $tag does not point at $RELEASE_COMMIT."
+  done
 }
 
 create_github_release() {
@@ -393,7 +397,8 @@ push_spec_repo() {
 
 verify_final_state() {
   [ "$(git ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')" = "$RELEASE_COMMIT" ] || fail "origin/$BRANCH moved."
-  [ "$(git ls-remote origin "refs/tags/$TAG_PREFIX$VERSION" | awk '{print $1}')" = "$RELEASE_COMMIT" ] || fail "Remote tag is wrong."
+  [ "$(git ls-remote origin "refs/tags/$TAG_PREFIX$VERSION" | awk '{print $1}')" = "$RELEASE_COMMIT" ] || fail "Remote tag $TAG_PREFIX$VERSION is wrong."
+  [ "$(git ls-remote origin "refs/tags/$VERSION" | awk '{print $1}')" = "$RELEASE_COMMIT" ] || fail "Remote tag $VERSION is wrong."
   gh release view "$TAG_PREFIX$VERSION" --repo "$GH_REPO" >/dev/null
   gh api "repos/$SPEC_REPO_SLUG/contents/$POD_NAME/$VERSION/$PODSPEC" >/dev/null 2>&1 \
     || fail "Spec repo $SPEC_REPO_SLUG does not contain $POD_NAME/$VERSION/$PODSPEC."
@@ -457,19 +462,19 @@ main() {
     return 0
   fi
 
-  echo "Live: this commits, pushes, tags $TAG_PREFIX$VERSION, creates a GitHub Release and pushes to the spec repo."
+  echo "Live: this commits, pushes, tags $TAG_PREFIX$VERSION and $VERSION, creates a GitHub Release and pushes to the spec repo."
   run_validation
   run_step "Extract release notes" "Add bullets under the [$VERSION] changelog section." create_release_notes
   run_step "Commit release files" "Inspect 'git status' and 'git log -1', then rerun." commit_release_files
   run_step "Push release commit" "Resolve the push failure, then: git push origin $BRANCH" push_release_commit
-  run_step "Create and push tag $TAG_PREFIX$VERSION" "Push it by hand: git push origin refs/tags/$TAG_PREFIX$VERSION" create_and_push_tag
+  run_step "Create and push tags $TAG_PREFIX$VERSION and $VERSION" "Push them by hand: git push origin refs/tags/$TAG_PREFIX$VERSION refs/tags/$VERSION" create_and_push_tag
   run_step "Create GitHub Release" "Rerun: gh release create $TAG_PREFIX$VERSION --repo $GH_REPO --notes-file <notes> --verify-tag" create_github_release
   run_step "Push podspec to spec repo" "Rerun: pod repo push $SPEC_REPO $PODSPEC --allow-warnings" push_spec_repo
   run_step "Final state verification" "Inspect the remote branch, tag, release and spec repo." verify_final_state
 
   echo ""
   echo "✓ Released $COMPONENT $VERSION"
-  echo "  Tag:      $TAG_PREFIX$VERSION ($RELEASE_COMMIT)"
+  echo "  Tags:     $TAG_PREFIX$VERSION (CocoaPods) and $VERSION (SwiftPM) at $RELEASE_COMMIT"
   echo "  Release:  $RELEASE_URL"
   echo "  Pod:      $POD_NAME $VERSION in $SPEC_REPO_SLUG"
   echo "  Next:     ios/core's DigiaEngage-source.podspec depends on '$POD_NAME ~> 0.1'; keep that range in step."
