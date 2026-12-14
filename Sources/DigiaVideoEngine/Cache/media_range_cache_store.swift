@@ -591,7 +591,7 @@ public actor MediaRangeCacheStore {
             }
             var writable = entry.isWritable && entry.maxStoredEnd <= maxBytes
             var unsaved: Int64 = 0
-            var savedAt = ProcessInfo.processInfo.systemUptime
+            var savedAt = MonotonicClock.nowSeconds()
             for try await chunk in result.chunks {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
@@ -602,7 +602,7 @@ public actor MediaRangeCacheStore {
                         do {
                             try entry.write(chunk, at: chunkStart)
                             unsaved += Int64(chunk.count)
-                            let now = ProcessInfo.processInfo.systemUptime
+                            let now = MonotonicClock.nowSeconds()
                             if unsaved >= Self.persistEveryBytes || now - savedAt >= Self.persistEverySeconds {
                                 entry.persist()
                                 unsaved = 0

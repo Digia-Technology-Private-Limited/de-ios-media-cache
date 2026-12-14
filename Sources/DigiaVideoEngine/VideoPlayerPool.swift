@@ -175,7 +175,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     public init(
         maxPlayers: Int = maxPoolPlayers(deviceClass: deviceClassFor(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)),
         onDecoderBusy: (@MainActor (_ livePlayers: Int, _ replaced: Bool) -> Void)? = nil,
-        clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        clock: @escaping () -> TimeInterval = { MonotonicClock.nowSeconds() },
         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, task in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { task() } }
         },

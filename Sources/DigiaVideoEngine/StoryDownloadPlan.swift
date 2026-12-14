@@ -384,13 +384,13 @@ public final class StoryPlanDriver {
             let warm = warm
             let onWarm = onWarm
             tasks[index] = Task { [weak self] in
-                let began = ProcessInfo.processInfo.systemUptime
+                let began = MonotonicClock.nowSeconds()
                 let delivered = await warm(work.url, work.kind, work.bytes)
                 // A warm the plan moved on from measured nothing: no vote. One that failed delivered
                 // 0 bytes, which `SlowNetworkThroughput.note` does not count.
                 guard !Task.isCancelled else { return }
                 if work.kind == .video, work.bytes != nil {
-                    onWarm(delivered, ProcessInfo.processInfo.systemUptime - began)
+                    onWarm(delivered, MonotonicClock.nowSeconds() - began)
                 }
                 self?.tasks[index] = nil
                 if delivered > 0 { self?.warmed.insert(index) }
