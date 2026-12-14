@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Improvements
+
+- Elapsed time is measured with a monotonic clock instead of `ProcessInfo.systemUptime`, matching the Android engine.
+
 ## [1.0.1] - 2026-12-14
 
 ### Bug Fixes
