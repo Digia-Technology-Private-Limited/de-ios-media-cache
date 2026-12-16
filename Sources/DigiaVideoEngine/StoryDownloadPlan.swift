@@ -289,6 +289,11 @@ public final class StoryPlanDriver {
     /// hold keeps its old rank, as before. Needs the plan to name the current page's player.
     public var reRanksKeptHolds = false
 
+    /// Opt-in to the pool's session negative cache (`VideoPlayerPool.recordFailure`): a link that
+    /// failed with an HTTP 4xx or as an invalid URL is not held and not warmed, and a hold already
+    /// taken for it is given back. Off, the plan treats every link as it always did.
+    public var usesNegativeCache = false
+
     public init(
         pool: VideoPlayerPool,
         warm: @escaping @Sendable (String, MediaPrefetchKind, Int?) async -> Int,
@@ -334,12 +339,12 @@ public final class StoryPlanDriver {
         }
         var wanted: [(index: Int, priority: PoolPriority)] = []
         for action in actions {
-            if case let .player(index, priority) = action { wanted.append((index, priority)) }
+            if case let .player(index, priority) = action, !isKnownFailed(urlOf(index)) { wanted.append((index, priority)) }
         }
         let wantedIndices = Set(wanted.map(\.index))
         let currentIndex = wanted.first { $0.priority == .viewerPage }?.index
         for (index, entry) in held where !wantedIndices.contains(index) {
-            if keep.contains(index) {
+            if keep.contains(index), !isKnownFailed(urlOf(index)) {
                 // Kept for the page just left or the one a back-swipe returns to: it waits silently.
                 prepareNeighbour(entry.player)
                 if reRanksKeptHolds, let currentIndex {
@@ -377,14 +382,22 @@ public final class StoryPlanDriver {
         player.setMuted(true)
     }
 
+    /// Whether an opted-in plan (`usesNegativeCache`) must leave this link alone.
+    private func isKnownFailed(_ url: String) -> Bool {
+        guard usesNegativeCache, let usable = mediaUsableURL(url) else { return false }
+        return pool.recordedFailure(for: usable) != nil
+    }
+
     private func updateBytes(actions: [StoryDownloadPlan.Action], urlOf: (Int) -> String, isVideoOf: (Int) -> Bool) {
         var wanted: [Int: (url: String, kind: MediaPrefetchKind, bytes: Int?)] = [:]
         for action in actions {
             switch action {
             case let .firstBytes(index):
-                wanted[index] = (urlOf(index), .video, storyFirstBytes)
+                if !isKnownFailed(urlOf(index)) { wanted[index] = (urlOf(index), .video, storyFirstBytes) }
             case let .wholeFile(index):
-                wanted[index] = isVideoOf(index) ? (urlOf(index), .video, nil) : (urlOf(index), .image, nil)
+                if !isKnownFailed(urlOf(index)) {
+                    wanted[index] = isVideoOf(index) ? (urlOf(index), .video, nil) : (urlOf(index), .image, nil)
+                }
             case .player:
                 break
             }

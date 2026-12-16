@@ -23,6 +23,11 @@ public struct VideoShowingSpec: Equatable {
     /// Whether something better than a spinner shows before the first frame (a usable still, or a
     /// bare view whose caller draws its own). Only when not does the spinner come.
     public var hasStill: Bool
+    /// Opts in to the pool's session negative cache (`VideoPlayerPool.recordFailure`): a link that
+    /// failed with an HTTP 4xx or as an invalid URL fails at once with that failure, with no
+    /// borrow and no request. Off, the link is tried as always. Set after `init`, so the
+    /// initializer is unchanged.
+    public var usesNegativeCache = false
 
     public init(
         url: String, key: String? = nil, priority: PoolPriority = .onScreen, loop: Bool = false,
@@ -43,7 +48,7 @@ public struct VideoShowingSpec: Equatable {
 }
 
 /// Why a showing failed. Each SDK maps it to its own health cause.
-public enum VideoShowingFailure: Equatable, Sendable {
+public enum VideoShowingFailure: Error, Equatable, Sendable {
     /// The URL is not usable; nothing was borrowed.
     case invalidURL
     /// The player's failure. Never `.network`: a network failure waits and tries again (rule 11).
@@ -97,6 +102,8 @@ public enum VideoShowingState: Equatable {
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL. HTTP and decode
 ///    failures, and an unusable URL, fail so; a network failure does not, before the first frame
 ///    or after it (rule 11). A cached head plays offline before that wait begins (the range cache).
+///    An HTTP 4xx or an invalid URL is also remembered by the pool (`recordFailure`); a spec that
+///    opts in (`usesNegativeCache`) fails at once with the remembered failure, with no borrow.
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still, and never for
@@ -515,7 +522,17 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             refreshState()
             refreshStallSpinner()
         }
-        let player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
+        let player: DigiaVideoPlayer
+        if spec.usesNegativeCache {
+            switch pool.borrowUnlessKnownFailed(key: request.key, url: request.url, priority: spec.priority) {
+            case let .success(granted): player = granted
+            case let .failure(known):
+                fail(known)
+                return
+            }
+        } else {
+            player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
+        }
         lostPlayer = false
         let eviction = pool.observeEviction(of: request.key) { [weak self] in self?.evicted() }
         lease = (request.key, spec.priority, eviction, request.own)
@@ -745,6 +762,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func fail(_ cause: VideoShowingFailure) {
         guard failure == nil else { return }
+        // Every showing records, whether or not it opted in; only an opted-in one reads it (P2).
+        if let url = request?.url { pool.recordFailure(cause, for: url) }
         failure = cause
         showSpinner = false
         spinnerTask?.cancel()

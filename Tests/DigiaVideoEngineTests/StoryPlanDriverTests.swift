@@ -491,6 +491,41 @@ extension EngineTests {
             driver.cancelAll(); plain.cancelAll()
         }
 
+        // Guards `isKnownFailed` in `updatePlayers` and `updateBytes`: an opted-in plan neither holds nor
+        // warms a link the pool remembers as failed, and gives back a hold it took before the link failed;
+        // a plan that did not opt in does both as before.
+        @Test("an opted-in plan neither holds nor warms a link that failed with a 4xx, and lets go of one it held")
+        func anOptedInPlanSkipsAKnownFailure() async {
+            let probe = WarmProbe(immediate: storyFirstBytes)
+            let pool = pool(size: 4)
+            let optedIn = driver(probe, pool: pool)
+            optedIn.usesNegativeCache = true
+            let window: [StoryDownloadPlan.Action] = [
+                .player(index: 1, priority: .viewerPage), .player(index: 2, priority: .viewerNext),
+                .firstBytes(index: 3), .player(index: 0, priority: .viewerPrev),
+            ]
+            pool.recordFailure(.player(.http(403)), for: URL(string: remote[3])!)
+            pool.recordFailure(.player(.http(503)), for: URL(string: remote[0])!)
+            apply(optedIn, window)
+            #expect(optedIn.heldIndices == [0, 1, 2])
+
+            pool.recordFailure(.player(.http(404)), for: URL(string: remote[2])!)
+            apply(optedIn, window)
+            await settle()
+
+            #expect(optedIn.heldIndices == [0, 1], "page 2 is let go; page 0 failed with a 5xx, which is not remembered")
+            #expect(pool.heldKeys == [key(0), key(1)])
+            #expect(!probe.started.contains(remote[3]), "the 403 link is not warmed")
+
+            let plainProbe = WarmProbe(immediate: storyFirstBytes)
+            let plain = driver(plainProbe, pool: self.pool(size: 4))
+            apply(plain, window)
+            await settle()
+            #expect(plain.heldIndices == [0, 1, 2])
+            #expect(plainProbe.started == [remote[3]])
+            optedIn.cancelAll(); plain.cancelAll()
+        }
+
         // DRV-08
         // Guards the first loop of `updatePlayers` (`pool.heldPlayer(for: entry.key) !== entry.player`): a hold
         // the pool took back is forgotten, so the next update borrows the key anew instead of trusting a hold

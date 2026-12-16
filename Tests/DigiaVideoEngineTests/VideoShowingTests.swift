@@ -315,6 +315,42 @@ extension EngineTests {
             #expect(pool.heldKeys.isEmpty, "close gave back the hold it has now, not the one it opened with")
         }
 
+        // Guards `fail`'s `pool.recordFailure` and the `usesNegativeCache` branch of `attemptBorrow`: a 404
+        // met by a showing that did not opt in is what an opted-in one is refused with, and one that did
+        // not opt in still tries the link. A 5xx is never remembered.
+        @Test("rule 6: an opted-in showing fails at once for a link that failed with a 4xx; one that did not opt in tries it")
+        func optedInShowingFailsAtOnceForAKnownFailure() throws {
+            let pool = pool(size: 3)
+            let met = showing(pool)
+            met.show(VideoShowingSpec(url: url(0), key: "a"))
+            met.videoPlayer(try #require(met.player), didFail: .http(404), error: nil)
+            let serverError = showing(pool)
+            serverError.show(VideoShowingSpec(url: url(1), key: "s"))
+            serverError.videoPlayer(try #require(serverError.player), didFail: .http(503), error: nil)
+
+            var failures: [VideoShowingFailure] = []
+            let optedIn = showing(pool)
+            optedIn.onFailure = { failures.append($0) }
+            var spec = VideoShowingSpec(url: url(0), key: "b")
+            spec.usesNegativeCache = true
+            optedIn.show(spec)
+
+            #expect(failures == [.player(.http(404))])
+            #expect(optedIn.player == nil)
+            #expect(pool.heldKeys.isEmpty, "nothing was borrowed")
+
+            let plain = showing(pool)
+            plain.show(VideoShowingSpec(url: url(0), key: "c"))
+            #expect(plain.player != nil, "not opted in: the link is tried again")
+
+            let retried = showing(pool)
+            var retriedSpec = VideoShowingSpec(url: url(1), key: "r")
+            retriedSpec.usesNegativeCache = true
+            retried.show(retriedSpec)
+            #expect(retried.player != nil, "a 5xx is not remembered, even for an opted-in showing")
+            plain.close(); retried.close()
+        }
+
         // Guards `pool.giveBack` in `releaseLease`, and `discard` for an own key.
         @Test("rule 7: close gives back the hold; a keyless player is destroyed")
         func closeGivesBack() {
