@@ -24,7 +24,7 @@ public struct VideoShowingSpec: Equatable {
     /// bare view whose caller draws its own). Only when not does the spinner come.
     public var hasStill: Bool
     /// Opts in to the pool's session negative cache (`VideoPlayerPool.recordFailure`): a link that
-    /// failed with an HTTP 4xx or as an invalid URL fails at once with that failure, with no
+    /// failed with a remembered HTTP 4xx (not 408, 429, 416) or as an invalid URL fails at once with that failure, with no
     /// borrow and no request. Off, the link is tried as always. Set after `init`, so the
     /// initializer is unchanged.
     public var usesNegativeCache = false
@@ -359,7 +359,6 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         syncSound(userAction: soundTurnedOn)
     }
 
-    /// The view drew the player's first frame.
     /// Moves the held lease to `priority`. True when it moved up, which is when its level is
     /// written again; a showing with no player has no lease, and borrows at the spec's rank later.
     private func reRankLease(to priority: PoolPriority) -> Bool {
@@ -369,6 +368,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         return priority < lease.priority
     }
 
+    /// The view drew the player's first frame.
     public func frameShown() {
         guard !firstFrameShown, failure == nil, let player else { return }
         firstFrameShown = true

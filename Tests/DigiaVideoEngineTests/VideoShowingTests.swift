@@ -348,7 +348,31 @@ extension EngineTests {
             retriedSpec.usesNegativeCache = true
             retried.show(retriedSpec)
             #expect(retried.player != nil, "a 5xx is not remembered, even for an opted-in showing")
-            plain.close(); retried.close()
+
+            // P1r1-01/02: the key is the full URL. A 403 on a signed link does not block the re-signed
+            // one, and a 429 is not remembered at all.
+            let signed = showing(pool)
+            signed.show(VideoShowingSpec(url: url(2) + "?sig=one", key: "g"))
+            signed.videoPlayer(try #require(signed.player), didFail: .http(403), error: nil)
+            let throttled = showing(pool)
+            throttled.show(VideoShowingSpec(url: url(3), key: "t"))
+            throttled.videoPlayer(try #require(throttled.player), didFail: .http(429), error: nil)
+            var resignedSpec = VideoShowingSpec(url: url(2) + "?sig=two", key: "g2")
+            resignedSpec.usesNegativeCache = true
+            let resigned = showing(pool)
+            resigned.show(resignedSpec)
+            #expect(resigned.player != nil, "a re-signed link is a new link")
+            var sameSpec = VideoShowingSpec(url: url(2) + "?sig=one", key: "g3")
+            sameSpec.usesNegativeCache = true
+            let same = showing(pool)
+            same.show(sameSpec)
+            #expect(same.player == nil, "the identical link is refused at once")
+            var throttledSpec = VideoShowingSpec(url: url(3), key: "t2")
+            throttledSpec.usesNegativeCache = true
+            let again = showing(pool)
+            again.show(throttledSpec)
+            #expect(again.player != nil, "a 429 is not remembered")
+            plain.close(); retried.close(); resigned.close(); again.close()
         }
 
         // Guards `pool.giveBack` in `releaseLease`, and `discard` for an own key.

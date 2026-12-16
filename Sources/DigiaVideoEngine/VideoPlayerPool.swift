@@ -164,8 +164,8 @@ public final class VideoPlayerPool: @unchecked Sendable {
     /// `keptPlayheadLimit` entries, the oldest dropped first (N8).
     private var evictedResume: [String: (url: URL, ms: Int64, at: UInt64)] = [:]
     private var seq: UInt64 = 0
-    /// The session negative cache (P2): links that failed with an HTTP 4xx or as an invalid URL, by
-    /// `mediaCacheKey(for:)`, for the life of the pool. Only an opted-in reader consults it.
+    /// The session negative cache (P2): links that failed with an HTTP 4xx (not 408, 429 or 416) or as an
+    /// invalid URL, by the full trimmed URL string, for the life of the pool. Only an opted-in reader consults it.
     private var knownFailures: [String: VideoShowingFailure] = [:]
     /// Tokens from `observeMemoryPressure`, removed in `deinit`.
     private var memoryPressureObservers: [NSObjectProtocol] = []
@@ -257,7 +257,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     /// Like `borrow`, for a caller that opts in to the session negative cache: a link that failed
-    /// with an HTTP 4xx or as an invalid URL (`recordFailure`) is refused at once with that failure,
+    /// with a remembered failure (`recordFailure`) is refused at once with that failure,
     /// with no player handed out and no load started. Any other link borrows exactly as `borrow`
     /// does, so a 5xx, network or decode failure is retried.
     @MainActor
@@ -272,28 +272,29 @@ public final class VideoPlayerPool: @unchecked Sendable {
     }
 
     /// Remembers that `url` failed, for the readers that opt in (`recordedFailure`,
-    /// `borrowUnlessKnownFailed`). Only an HTTP 4xx and an invalid URL are kept: a 5xx, a network
-    /// or a decode failure may pass, so the link is tried again. Keyed by `mediaCacheKey(for:)`, so
-    /// another signature of the same file is the same link. Every surface records; nothing here
+    /// `borrowUnlessKnownFailed`). Only an HTTP 4xx and an invalid URL are kept, except 408, 429 and
+    /// 416: those, a 5xx, a network or a decode failure may pass, so the link is tried again. Keyed by
+    /// the full trimmed URL string, so a re-signed link is a new link while the identical one is
+    /// refused at once (P1r1-01). Every surface records; nothing here
     /// changes what a borrow does.
     @MainActor
     public func recordFailure(_ failure: VideoShowingFailure, for url: URL) {
         let remembered: Bool
         switch failure {
         case .invalidURL: remembered = true
-        case let .player(.http(status)): remembered = (400..<500).contains(status)
+        case let .player(.http(status)): remembered = (400..<500).contains(status) && ![408, 429, 416].contains(status)
         case .player: remembered = false
         }
         guard remembered else { return }
-        knownFailures[mediaCacheKey(for: url)] = failure
+        knownFailures[url.absoluteString] = failure
         VideoEngineDebug.log("pool negative cache: \(failure) url=\(VideoEngineDebug.describe(url))")
     }
 
-    /// The failure recorded for `url`'s file, if any. Nil for a link that never failed or failed in
+    /// The failure recorded for exactly `url`, if any. Nil for a link that never failed or failed in
     /// a way that is not remembered.
     @MainActor
     public func recordedFailure(for url: URL) -> VideoShowingFailure? {
-        knownFailures[mediaCacheKey(for: url)]
+        knownFailures[url.absoluteString]
     }
 
     /// Releases one hold of `priority` on `key` while it is still `player`'s. A stale call
