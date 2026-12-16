@@ -111,7 +111,8 @@ public final class DigiaVideoPlayer {
     nonisolated static let externalSettleDelay: TimeInterval = 0.15
     /// The item the events and the output are attached to.
     private var attachedItem: AVPlayerItem?
-    private var looping = false
+    /// Readable by the engine tests: what `setLooping` last wrote.
+    private(set) var looping = false
     private var wantsPlay = false
     /// The last playing state sent, so only a change is reported.
     private var reportedPlaying = false

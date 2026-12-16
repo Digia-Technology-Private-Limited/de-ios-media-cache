@@ -279,6 +279,28 @@ public final class VideoPlayerPool: @unchecked Sendable {
         scheduleTrim(after: Self.parkSeconds)
     }
 
+    /// Moves one hold of `oldPriority` on `key` to `newPriority`, keeping the same player: nothing
+    /// is reopened, the item keeps playing and its playhead is untouched. A stale call (evicted,
+    /// re-pointed away, re-borrowed by another player, no hold of `oldPriority` left) does nothing
+    /// and answers false. A hold that moves up counts as the latest borrow, as a new borrow at that
+    /// rank would (it is then the visible page `onMemoryPressure` looks for); one that moves down
+    /// keeps its recency.
+    @MainActor
+    @discardableResult
+    public func reRank(key: String, player: DigiaVideoPlayer, from oldPriority: PoolPriority, to newPriority: PoolPriority) -> Bool {
+        guard oldPriority != newPriority,
+              var holder = holders[key], holder.player === player,
+              let index = holder.holds.firstIndex(of: oldPriority) else { return false }
+        holder.holds[index] = newPriority
+        if newPriority < oldPriority {
+            seq &+= 1
+            holder.seq = seq
+        }
+        holders[key] = holder
+        VideoEngineDebug.log("pool reRank key=\(key) \(oldPriority) -> \(newPriority)")
+        return true
+    }
+
     /// `key`'s player failed because no decoder is free (`VideoFailure.decoderBusy`). With
     /// `replace`, takes another holder's player to free its decoder, in `decoderBusyVictim`'s
     /// order. The holder taken is told (its eviction observers) and its playhead kept. `key`'s player then gets a new item of its

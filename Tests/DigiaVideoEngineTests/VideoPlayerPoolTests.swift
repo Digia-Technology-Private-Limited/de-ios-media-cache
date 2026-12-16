@@ -825,9 +825,13 @@ extension EngineTests {
         }
 
         @Test("every Test Kit pool case passes", arguments: VideoPoolCases.ids)
-        func poolCase(_ id: String) throws {
+        func poolCase(_ id: String) async throws {
             let defaults = try #require(VideoPoolCases.file?["defaults"] as? [String: Any])
             let entry = try #require(VideoPoolCases.cases.first { $0["id"] as? String == id })
+            if entry["level"] as? String == "showing" {
+                try await showingCase(id, entry: entry)
+                return
+            }
             let poolConfig = (entry["pool"] ?? defaults["pool"]) as? [String: Int] ?? [:]
             // A player opened while this many keys are held already fails with decoder busy.
             let capacity = poolConfig["decoderCapacity"] ?? 3
@@ -879,6 +883,15 @@ extension EngineTests {
                 case "giveBack":
                     let player = try #require(pool.heldPlayer(for: key), "\(at)")
                     pool.giveBack(key: key, player: player, priority: rank)
+                case "reRank":
+                    let player = try #require(pool.heldPlayer(for: key), "\(at)")
+                    let moved = pool.reRank(
+                        key: key, player: player, from: Self.rank(step["from"] as? String ?? ""),
+                        to: Self.rank(step["to"] as? String ?? ""))
+                    if let expected = expect["moved"] as? Bool { #expect(moved == expected, "\(at) moved") }
+                    if let id = expect["player"] as? String {
+                        #expect(pool.heldPlayer(for: key).flatMap { playerIds[ObjectIdentifier($0.avPlayer)] } == id, "\(at)")
+                    }
                 case "setWantsPlay":
                     let player = try #require(pool.heldPlayer(for: key), "\(at)")
                     if wantsPlay { player.avPlayer.play() } else { player.avPlayer.pause() }
@@ -895,6 +908,79 @@ extension EngineTests {
                 }
                 if let expected = expect["evicted"] as? [String], op != "check" {
                     #expect(evicted.sorted() == expected.sorted(), "\(at) evicted")
+                }
+            }
+        }
+
+        /// The one case that runs on showings: the re-assert rule lives in `VideoShowing.show`. Each
+        /// key is a showing of the Test Kit's movie (it has a sound track) at volume 0.01, opened
+        /// paused as a plan's neighbour is. `driverMute` is the story plan driver itself taking the
+        /// player over (`StoryPlanDriver.update`, which pauses and mutes it), then un-looping it, which
+        /// is what the case says the driver does (the Android driver does; this one never wrote the
+        /// loop, so the un-loop is the harness's). `reRank` is `show` with the new rank and autoplay
+        /// on: the page plays.
+        private func showingCase(_ id: String, entry: [String: Any]) async throws {
+            let movie = try #require(EngineTestkit.workspaceURL()?
+                .appendingPathComponent("testkit/mock-server/assets/movie.mp4").absoluteString)
+            let pool = VideoPlayerPool(maxPlayers: 3, makeItem: { AVPlayerItem(url: $0) })
+            var showings: [String: VideoShowing] = [:]
+            var specs: [String: VideoShowingSpec] = [:]
+            var drivers: [String: StoryPlanDriver] = [:]
+            defer {
+                showings.values.forEach { $0.close() }
+                drivers.values.forEach { $0.cancelAll() }
+            }
+
+            for (index, step) in (entry["steps"] as? [[String: Any]] ?? []).enumerated() {
+                let op = step["op"] as? String ?? ""
+                let key = step["key"] as? String ?? ""
+                let at = "\(id) step \(index) \(op) \(key)"
+                let expect = step["expect"] as? [String: Any] ?? [:]
+                switch op {
+                case "openShowing":
+                    let authored = step["spec"] as? [String: Any] ?? [:]
+                    let spec = VideoShowingSpec(
+                        url: movie, key: key, priority: Self.rank(step["rank"] as? String ?? "onScreen"),
+                        loop: authored["loop"] as? Bool ?? false, muted: authored["muted"] as? Bool ?? true,
+                        volume: 0.01, autoplay: false, hasStill: true)
+                    let showing = VideoShowing(pool: pool, spinnerDelay: 10)
+                    showing.show(spec)
+                    showings[key] = showing
+                    specs[key] = spec
+                    #expect((showing.player != nil ? "granted" : "failed") == (expect["result"] as? String ?? "granted"), "\(at)")
+                case "driverMute":
+                    let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+                    drivers[key] = driver
+                    driver.update(
+                        actions: [.player(index: 0, priority: .viewerNext)],
+                        urlOf: { _ in movie }, isVideoOf: { _ in true }, keyOf: { _ in key })
+                    showings[key]?.player?.setLooping(false)
+                case "reRank":
+                    let showing = try #require(showings[key], "\(at)")
+                    var spec = try #require(specs[key], "\(at)")
+                    // The sound claim needs the item's tracks, known once it is ready.
+                    #expect(await waitUntilEngine { showing.player?.hasAudioTrack == true }, "\(at) item ready")
+                    spec.priority = Self.rank(step["to"] as? String ?? "")
+                    spec.autoplay = true
+                    specs[key] = spec
+                    showing.show(spec)
+                    if let moved = expect["moved"] as? Bool {
+                        #expect((pool.priority(of: key) == spec.priority) == moved, "\(at) moved")
+                    }
+                case "check":
+                    let showing = try #require(showings[key], "\(at)")
+                    // A claim waits for the player's own writes to settle (`externalSettleDelay`).
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    let player = showing.player
+                    func settles(_ read: () -> Bool?, to expected: Bool?) async -> Bool {
+                        guard let expected else { return true }
+                        return await waitUntilEngine(timeout: 3) { read() == expected }
+                    }
+                    #expect(await settles({ player?.avPlayer.isMuted }, to: expect["muted"] as? Bool), "\(at) muted")
+                    #expect(await settles({ player?.looping }, to: expect["loops"] as? Bool), "\(at) loops")
+                    #expect(await settles({ showing.ownsSound }, to: expect["ownsSound"] as? Bool), "\(at) ownsSound")
+                default:
+                    Issue.record("unknown op \(op) in \(at)")
                 }
             }
         }

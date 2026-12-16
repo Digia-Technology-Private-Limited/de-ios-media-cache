@@ -270,7 +270,7 @@ public final class StoryPlanDriver {
     private struct Held {
         let key: String
         let player: DigiaVideoPlayer
-        let priority: PoolPriority
+        var priority: PoolPriority
     }
 
     private let pool: VideoPlayerPool
@@ -282,6 +282,12 @@ public final class StoryPlanDriver {
     private var tasks: [Int: Task<Void, Never>] = [:]
     private var warmed: Set<Int> = []
     private var held: [Int: Held] = [:]
+
+    /// Opt-in. A `keepPlayersFor` hold moves to the rank its page has now, so it never keeps the rank
+    /// it had when it was held: the page just left is `viewerPrev` (or `viewerNext` after a swipe
+    /// back) as soon as the new page is named, not only once that page shows a frame. Off, a kept
+    /// hold keeps its old rank, as before. Needs the plan to name the current page's player.
+    public var reRanksKeptHolds = false
 
     public init(
         pool: VideoPlayerPool,
@@ -331,10 +337,17 @@ public final class StoryPlanDriver {
             if case let .player(index, priority) = action { wanted.append((index, priority)) }
         }
         let wantedIndices = Set(wanted.map(\.index))
+        let currentIndex = wanted.first { $0.priority == .viewerPage }?.index
         for (index, entry) in held where !wantedIndices.contains(index) {
             if keep.contains(index) {
                 // Kept for the page just left or the one a back-swipe returns to: it waits silently.
                 prepareNeighbour(entry.player)
+                if reRanksKeptHolds, let currentIndex {
+                    let rank: PoolPriority = index > currentIndex ? .viewerNext : .viewerPrev
+                    if rank != entry.priority, pool.reRank(key: entry.key, player: entry.player, from: entry.priority, to: rank) {
+                        held[index]?.priority = rank
+                    }
+                }
             } else {
                 pool.giveBack(key: entry.key, player: entry.player, priority: entry.priority)
                 held[index] = nil

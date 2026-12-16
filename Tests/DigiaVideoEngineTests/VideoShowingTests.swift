@@ -286,6 +286,35 @@ extension EngineTests {
             failing.close()
         }
 
+        // Guards `pool.reRank` and the `self.lease = ...` that follows it in `reRankLease`: without the
+        // first the pool keeps the old rank; without the second `close` gives back a hold of the old
+        // rank, which the pool no longer has, and the new one is never freed.
+        @Test("a changed rank moves the hold in place: the same player, no new first frame, and close frees the new hold")
+        func aChangedRankMovesTheHoldInPlace() throws {
+            let pool = pool(size: 3)
+            let video = showing(pool)
+            var firstFrames = 0
+            var gaveUp = 0
+            video.onFirstFrame = { firstFrames += 1 }
+            video.onGiveUp = { gaveUp += 1 }
+            video.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerNext, autoplay: false))
+            let player = try #require(video.player)
+            video.frameShown()
+
+            video.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerPage, autoplay: false))
+            video.frameShown()
+
+            #expect(video.player === player)
+            #expect(pool.priority(of: "a") == .viewerPage)
+            #expect(firstFrames == 1, "the first frame is not shown again: nothing was reopened")
+            #expect(gaveUp == 0)
+
+            video.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerPrev, autoplay: false))
+            #expect(pool.priority(of: "a") == .viewerPrev)
+            video.close()
+            #expect(pool.heldKeys.isEmpty, "close gave back the hold it has now, not the one it opened with")
+        }
+
         // Guards `pool.giveBack` in `releaseLease`, and `discard` for an own key.
         @Test("rule 7: close gives back the hold; a keyless player is destroyed")
         func closeGivesBack() {

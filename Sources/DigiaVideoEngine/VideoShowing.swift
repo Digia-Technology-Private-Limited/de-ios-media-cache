@@ -323,13 +323,23 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     /// Mount and update in one: a new URL or key closes the old showing and opens the new one;
-    /// otherwise the spec's loop, mute, volume and autoplay apply to the player held.
+    /// otherwise the spec's loop, mute, volume and autoplay apply to the player held. A changed
+    /// `priority` moves the pool hold to the new rank in place (`VideoPlayerPool.reRank`): the same
+    /// player, no reopen and no new first frame. A showing that moves up (a held neighbour that
+    /// becomes the page) writes its own mute, volume and loop again and claims its sound: the story
+    /// plan driver mutes the neighbours it keeps ready behind the showing's back, and nothing else
+    /// would put the authored level back.
     public func show(_ spec: VideoShowingSpec) {
         guard let old = self.spec, old.url == spec.url, old.key == spec.key else {
             open(spec)
             return
         }
         self.spec = spec
+        if reRankLease(to: spec.priority) {
+            silencedByOther = false
+            writeLevel(of: player, volume: spec.volume, muted: spec.muted)
+            player?.setLooping(spec.loop)
+        }
         if old.loop != spec.loop { player?.setLooping(spec.loop) }
         var soundTurnedOn = false
         if old.volume != spec.volume || old.muted != spec.muted {
@@ -343,6 +353,15 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     /// The view drew the player's first frame.
+    /// Moves the held lease to `priority`. True when it moved up, which is when its level is
+    /// written again; a showing with no player has no lease, and borrows at the spec's rank later.
+    private func reRankLease(to priority: PoolPriority) -> Bool {
+        guard let lease, let player, lease.priority != priority,
+              pool.reRank(key: lease.key, player: player, from: lease.priority, to: priority) else { return false }
+        self.lease = (lease.key, priority, lease.eviction, lease.own)
+        return priority < lease.priority
+    }
+
     public func frameShown() {
         guard !firstFrameShown, failure == nil, let player else { return }
         firstFrameShown = true

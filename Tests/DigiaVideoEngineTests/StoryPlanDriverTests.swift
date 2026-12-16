@@ -467,6 +467,30 @@ extension EngineTests {
             driver.cancelAll()
         }
 
+        // Guards the `reRanksKeptHolds` branch of `updatePlayers`, and its direction: the page just left is
+        // behind the new page after a swipe on, and ahead of it after a swipe back. Off, a kept hold keeps
+        // the rank it had.
+        @Test("a kept hold takes the rank its page has now: behind after a swipe on, ahead after a swipe back")
+        func aKeptHoldTakesTheRankItsPageHasNow() {
+            let pool = pool(size: 4)
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            let plain = StoryPlanDriver(pool: self.pool(size: 4), warm: { _, _, _ in 0 })
+            driver.reRanksKeptHolds = true
+
+            update(driver, at: 1, firstFrameShown: true)
+            update(driver, at: 2, firstFrameShown: false)
+            #expect(pool.priority(of: key(1)) == .viewerPrev, "page 1 was left to the next page")
+            update(driver, at: 2, firstFrameShown: true)
+            update(driver, at: 1, firstFrameShown: false)
+            #expect(pool.priority(of: key(2)) == .viewerNext, "page 2 was left back to the previous page")
+            #expect(pool.priority(of: key(1)) == .viewerPage)
+
+            update(plain, at: 1, firstFrameShown: true)
+            update(plain, at: 2, firstFrameShown: false)
+            #expect(plain.heldIndices == [1, 2])
+            driver.cancelAll(); plain.cancelAll()
+        }
+
         // DRV-08
         // Guards the first loop of `updatePlayers` (`pool.heldPlayer(for: entry.key) !== entry.player`): a hold
         // the pool took back is forgotten, so the next update borrows the key anew instead of trusting a hold
