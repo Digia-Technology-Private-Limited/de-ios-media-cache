@@ -110,6 +110,41 @@ extension EngineTests {
             ).count == 5, "metered alone changes nothing for an origin with Range")
         }
 
+        // Fails if a current page that gave up (its showing failed, or its link has a recorded failure) keeps its
+        // neighbours waiting for a first frame it will never draw: the `!firstFrameShown && !currentGaveUp` gate
+        // in plan. n±1 held and n±2 warmed, with the other window rules unchanged.
+        @Test("with the opt-in, a current page that gave up still gets n±1 held and n±2 warmed")
+        func aCurrentPageThatGaveUpStillGetsItsNeighboursHeldAndWarmed() {
+            let stories = Array(repeating: video, count: 5)
+
+            #expect(StoryDownloadPlan.plan(
+                stories: stories, currentIndex: 2, firstFrameShown: false, slowNetwork: false, currentGaveUp: true
+            ) == [
+                player(2, .viewerPage),
+                player(3, .viewerNext), .firstBytes(index: 4),
+                player(1, .viewerPrev), .firstBytes(index: 0),
+            ])
+            // As after a first frame: a slow network still plans only the next story's first bytes.
+            #expect(StoryDownloadPlan.plan(
+                stories: stories, currentIndex: 2, firstFrameShown: false, slowNetwork: true, currentGaveUp: true
+            ) == [player(2, .viewerPage), .firstBytes(index: 3)])
+        }
+
+        // Fails if a caller that does not opt in stops waiting: the plan without `currentGaveUp` must still plan
+        // only the current page before a first frame, and `currentGaveUp: false` must be that same plan.
+        @Test("without the opt-in the plan still waits for the first frame")
+        func withoutTheOptInThePlanStillWaitsForTheFirstFrame() {
+            let stories = Array(repeating: video, count: 5)
+            let waiting = [player(2, .viewerPage)]
+
+            #expect(StoryDownloadPlan.plan(
+                stories: stories, currentIndex: 2, firstFrameShown: false, slowNetwork: false
+            ) == waiting)
+            #expect(StoryDownloadPlan.plan(
+                stories: stories, currentIndex: 2, firstFrameShown: false, slowNetwork: false, currentGaveUp: false
+            ) == waiting)
+        }
+
         // Fails if an empty list or a bad index throws: the
         // `isEmpty || !indices.contains` guard.
         @Test("empty stories and out-of-range index plan nothing")

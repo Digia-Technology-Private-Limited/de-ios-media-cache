@@ -12,7 +12,8 @@ import Network
 /// and byte actions in serving order.
 ///
 /// - `n` gets a player (`PoolPriority.onScreen`).
-/// - If the first frame has not shown, nothing else: neighbour work waits for it.
+/// - If the first frame has not shown, nothing else: neighbour work waits for it (unless the
+///   caller opted in to "first frame or gave up" and the current story gave up).
 /// - Slow network: first bytes of `n+1` only.
 /// - `n` last: player `n-1` (`viewerPrev`), first bytes of `n-2`.
 /// - Otherwise: player `n+1` (`viewerNext`), first bytes of `n+2`, player `n-1`, first bytes of `n-2`.
@@ -51,10 +52,33 @@ public enum StoryDownloadPlan {
         rangeSupported: Bool = true,
         meteredNetwork: Bool = false
     ) -> [Action] {
+        plan(
+            stories: stories, currentIndex: currentIndex, firstFrameShown: firstFrameShown,
+            slowNetwork: slowNetwork, rangeSupported: rangeSupported, meteredNetwork: meteredNetwork,
+            currentGaveUp: false
+        )
+    }
+
+    /// `plan` for a caller that opted in to "first frame or gave up" (reels): `currentGaveUp` is
+    /// true when the current story's showing failed or its link has a recorded failure
+    /// (`pool.recordedFailure(for:) != nil`, only on a surface that set
+    /// `StoryPlanDriver.usesNegativeCache`). Such a page never draws a frame, so it counts as
+    /// settled and the neighbours get their holds and warms as after a first frame, instead of
+    /// stalling behind a page the person cannot play. `currentGaveUp: false` is exactly the plan
+    /// above, which is what every caller that does not opt in gets.
+    public static func plan(
+        stories: [Item],
+        currentIndex: Int,
+        firstFrameShown: Bool,
+        slowNetwork: Bool,
+        rangeSupported: Bool = true,
+        meteredNetwork: Bool = false,
+        currentGaveUp: Bool
+    ) -> [Action] {
         guard !stories.isEmpty, stories.indices.contains(currentIndex) else { return [] }
         var actions: [Action] = []
         actions.append(playerOrWholeFile(stories: stories, index: currentIndex, priority: .viewerPage))
-        if !firstFrameShown { return actions }
+        if !firstFrameShown && !currentGaveUp { return actions }
         // An origin without Range sends whole files: on a slow or metered network no page but the
         // one on screen is downloaded, neither by a prepared player nor by a warm.
         if !rangeSupported, slowNetwork || meteredNetwork { return actions }
