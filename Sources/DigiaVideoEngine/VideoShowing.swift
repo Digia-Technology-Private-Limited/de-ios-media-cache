@@ -28,6 +28,12 @@ public struct VideoShowingSpec: Equatable {
     /// borrow and no request. Off, the link is tried as always. Set after `init`, so the
     /// initializer is unchanged.
     public var usesNegativeCache = false
+    /// Opts in to holding the first-frame report while the start seek (`startMs`, a kept playhead)
+    /// is pending or in flight: `frameShown()` then waits, and the seek's completion reports it.
+    /// Without it a player that opens at 0 and is sought a moment later shows frame 0 first (the
+    /// still is dropped for it) and then jumps. Off, the report is immediate, as always. Set after
+    /// `init`, so the initializer is unchanged.
+    public var holdsFirstFrameForStartSeek = false
 
     public init(
         url: String, key: String? = nil, priority: PoolPriority = .onScreen, loop: Bool = false,
@@ -229,6 +235,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// A start seek waits for the item to be ready, or is on its way: the player starts once it
     /// lands, so it never plays on from where the pool left it, nor from 0.
     private var seekPending = false
+    /// `frameShown()` came while the start seek was pending and the spec holds the report for it.
+    private var frameShownWaitsForSeek = false
     private(set) var pendingStartMs: Int64?
     private(set) var wantsPlaying = false
     private var appPaused = false
@@ -371,6 +379,12 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// The view drew the player's first frame.
     public func frameShown() {
         guard !firstFrameShown, failure == nil, let player else { return }
+        // Opted in: the frame of the start position is the first one to show, not frame 0 before it.
+        if seekPending, spec?.holdsFirstFrameForStartSeek == true {
+            frameShownWaitsForSeek = true
+            return
+        }
+        frameShownWaitsForSeek = false
         firstFrameShown = true
         showSpinner = false
         spinnerTask?.cancel()
@@ -580,6 +594,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 guard let self, self.player === video, self.seekPending else { return }
                 self.seekPending = false
                 self.applyPlaying(self.wantsPlaying, byUser: false)
+                if self.frameShownWaitsForSeek { self.frameShown() }
             }
         }
     }
@@ -614,6 +629,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         lease = nil
         player = nil
         seekPending = false
+        frameShownWaitsForSeek = false
         pendingStartMs = nil
         itemWasReady = false
     }
@@ -708,6 +724,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         lease = nil
         player = nil
         seekPending = false
+        frameShownWaitsForSeek = false
         pendingStartMs = nil
         itemWasReady = false
         firstFrameShown = false

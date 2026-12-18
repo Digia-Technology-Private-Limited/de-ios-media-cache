@@ -261,6 +261,33 @@ extension EngineTests {
             video.close()
         }
 
+        // Guards the `seekPending` hold at the top of `frameShown` and the `frameShown()` call at the end of the
+        // start seek's completion: a reel that returns to an evicted player must not drop its still for frame 0.
+        @Test("opted in, no first frame is reported before the start seek lands; off, it is reported at once", .enabled(if: testkitAvailable, testkitSkipReason))
+        func firstFrameWaitsForTheStartSeek() async throws {
+            for optedIn in [true, false] {
+                let pool = pool(size: 1)
+                let video = showing(pool)
+                var playheadAtFirstFrame: [Double] = []
+                video.onFirstFrame = { playheadAtFirstFrame.append(video.player?.avPlayer.currentTime().seconds ?? -1) }
+                var spec = VideoShowingSpec(url: movie, key: "a", autoplay: false, startMs: 2_000)
+                spec.holdsFirstFrameForStartSeek = optedIn
+                video.show(spec)
+
+                // The view reports its first frame while the start seek is still pending (the item is not ready).
+                video.frameShown()
+                if optedIn {
+                    #expect(playheadAtFirstFrame.isEmpty, "held while the start seek is pending")
+                    #expect(await waitUntilEngine { !playheadAtFirstFrame.isEmpty }, "reported by the seek's completion")
+                    #expect(playheadAtFirstFrame.first.map { $0 >= 1.9 } == true, "and only after it landed: \(playheadAtFirstFrame)")
+                } else {
+                    #expect(playheadAtFirstFrame.count == 1, "off: reported at once, before the seek")
+                }
+                #expect(video.firstFrameShown)
+                video.close()
+            }
+        }
+
         // SHOW-15 (the `onGiveUp` assertion below)
         // Guards `releasePlayer()` in `fail` and the `failure == nil` once-guard.
         @Test("rule 6: a failure gives the player back at once and reports once")
