@@ -14,6 +14,15 @@ AVFoundation loading requests through `MediaResourceLoader`.
 - `MediaResourceLoader`: AVFoundation resource-loader bridge for cached player items.
 - `RangeFetchClient`, `RangeFetchResponse`, and `URLSessionRangeFetchClient`: the injectable
   fetch boundary used by the SDK and its contract tests.
+- Video engine: `DigiaVideoPlayer` (one AVPlayer with play, seek, level and loop; `seek(toMillis:)`
+  is exact, `seek(toMillis:exact:)` is loose when `exact` is false) and `DigiaVideoPlayerObserver`;
+  `VideoPlayerPool` with `PoolPriority`, `DeviceClass` and the pool sizing functions; `VideoShowing`
+  with `VideoShowingSpec`, `VideoShowingState` and `VideoShowingFailure`; `StoryHandover` and
+  `storyRailHandover`; `StoryDownloadPlan`, `StoryPlanDriver` and the slow-network types
+  (`SlowNetworkSource`, `PathSlowNetworkSource`, `SlowNetworkThroughput`); `PlaybackOwner`,
+  `SoundOwner` and `SoundSessionPort`; `SplashVideoPlayer`; `VideoFailure`; the warm helpers
+  (`warmVideoBytes`, `MediaPrefetchKind`); `mediaUsableURL` and `mediaVideoItem`; and the debug
+  snapshots (`VideoEngineDebug`).
 
 All other implementation types remain module-internal. The package has no SDK, UI, or third-party
 dependencies.

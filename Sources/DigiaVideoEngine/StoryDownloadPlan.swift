@@ -183,8 +183,9 @@ extension SlowNetworkSource {
 /// `slowDownstreamKbps`; an unknown signal votes nothing. `isExpensive` (any cellular link or
 /// hotspot) is accepted but does not vote: it says what the link costs, not how fast it is, and
 /// counting it kept the plan to the current page's player on every mobile-data connection,
-/// 5G included, so every swipe started cold. A genuinely slow mobile link is caught by the
-/// measurement instead. Android adds the OS link rate; iOS exposes none (platform limit), so
+/// 5G included, so every swipe started cold. The stories viewer catches a slow mobile link by the
+/// measurement (`PathSlowNetworkSource` notes each warm); a caller may supply a `SlowNetworkSource`
+/// with no measurement (reels do), and then a link counts as slow only in Low Data Mode. Android adds the OS link rate; iOS exposes none (platform limit), so
 /// that vote does not exist here. Kept free of `NWPath` itself so tests pin the rule without
 /// constructing a path (`NWPath` has no public initializer).
 public func slowNetworkFor(
