@@ -113,6 +113,8 @@ public final class DigiaVideoPlayer {
     private var attachedItem: AVPlayerItem?
     /// Readable by the engine tests: what `setLooping` last wrote.
     private(set) var looping = false
+    /// Readable by the engine tests: the tolerance the last seek gave the AVPlayer, before and after.
+    private(set) var lastSeekTolerance = CMTime.zero
     private var wantsPlay = false
     /// The last playing state sent, so only a change is reported.
     private var reportedPlaying = false
@@ -293,13 +295,26 @@ public final class DigiaVideoPlayer {
         applyPlayState()
     }
 
+    /// How far a loose seek (`seek(toMillis:exact:)` with `exact` false) may land from the target, before
+    /// and after it: about half a second, what a drag needs to land on a nearby sync frame.
+    public static let looseSeekTolerance = CMTime(value: 500, timescale: 1_000)
+
+    /// Seeks to the frame at `ms`, exactly.
     public func seek(toMillis ms: Int64) {
+        seek(toMillis: ms, exact: true)
+    }
+
+    /// Seeks to `ms`. `exact` lands on that frame (a release, a start position); false may land up to
+    /// `looseSeekTolerance` either side, which is much cheaper to decode while a finger drags a scrubber.
+    public func seek(toMillis ms: Int64, exact: Bool) {
         guard !released else { return }
         let target = max(0, ms)
         let previous = avPlayer.currentTime()
         // A zero-tolerance seek to the very end never completes (flutter/flutter#124475), so
         // allow 1 ms there, as video_player_avfoundation does.
-        let tolerance = target >= (durationMs ?? .max) ? CMTime(value: 1, timescale: 1_000) : .zero
+        let tolerance = !exact ? Self.looseSeekTolerance
+            : target >= (durationMs ?? .max) ? CMTime(value: 1, timescale: 1_000) : .zero
+        lastSeekTolerance = tolerance
         avPlayer.seek(
             to: CMTime(value: target, timescale: 1_000), toleranceBefore: tolerance, toleranceAfter: tolerance
         ) { [weak self] _ in
