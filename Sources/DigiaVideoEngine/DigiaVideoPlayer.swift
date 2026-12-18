@@ -426,6 +426,8 @@ public final class DigiaVideoPlayer {
         externalCheck?.cancel()
         externalCheck = nil
         detachItem()
+        // A layer a view still shows (a SwiftUI host not updated yet) must not keep the destroyed player alive.
+        for layer in outputs.compactMap({ $0.object as? AVPlayerLayer }) where layer.player === avPlayer { layer.player = nil }
         outputs.removeAll()
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)

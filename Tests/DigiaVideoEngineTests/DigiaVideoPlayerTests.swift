@@ -289,6 +289,23 @@ extension EngineTests {
             override var isReadyForDisplay: Bool { ready }
         }
 
+        // Guards the `layer.player = nil` loop in `release()`: a view not yet updated keeps its layer, and a
+        // layer that still points at the destroyed player keeps its AVPlayer alive.
+        @Test("release() detaches the layers it was drawn in, so they no longer point at the destroyed AVPlayer")
+        func releaseDetachesLayers() {
+            weak var weakPlayer: DigiaVideoPlayer?
+            let layer = AVPlayerLayer()
+            do {
+                let player = DigiaVideoPlayer()
+                weakPlayer = player
+                player.attach(layer: layer)
+                #expect(layer.player === player.avPlayer)
+                player.release()
+            }
+            #expect(layer.player == nil)
+            #expect(weakPlayer == nil)
+        }
+
         // Guards the item check in `layerBecameReady` (R2-04): a readiness change read for the old
         // item, hopping to main after the re-point while the layer is still ready, is not the new
         // item's first frame. On device the re-attach in `adopt` usually hides this, so it is replayed

@@ -293,7 +293,9 @@ public let storyFirstBytes = 512 * 1_024
 public final class StoryPlanDriver {
     private struct Held {
         let key: String
-        let player: DigiaVideoPlayer
+        /// Weak: the pool owns the player. A hold the pool took back (memory pressure, a re-point) must not keep a
+        /// destroyed player alive until the next update.
+        weak var player: DigiaVideoPlayer?
         var priority: PoolPriority
     }
 
@@ -343,7 +345,9 @@ public final class StoryPlanDriver {
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         warmed.removeAll()
-        held.values.forEach { pool.giveBack(key: $0.key, player: $0.player, priority: $0.priority) }
+        for entry in held.values {
+            if let player = entry.player { pool.giveBack(key: entry.key, player: player, priority: entry.priority) }
+        }
         held.removeAll()
     }
 
@@ -358,7 +362,7 @@ public final class StoryPlanDriver {
         actions: [StoryDownloadPlan.Action], urlOf: (Int) -> String, keyOf: (Int) -> String, keep: Set<Int>
     ) {
         // A hold the pool took back (eviction, re-point) is gone already.
-        for (index, entry) in held where pool.heldPlayer(for: entry.key) !== entry.player {
+        for (index, entry) in held where entry.player == nil || pool.heldPlayer(for: entry.key) !== entry.player {
             held[index] = nil
         }
         var wanted: [(index: Int, priority: PoolPriority)] = []
@@ -368,31 +372,32 @@ public final class StoryPlanDriver {
         let wantedIndices = Set(wanted.map(\.index))
         let currentIndex = wanted.first { $0.priority == .viewerPage }?.index
         for (index, entry) in held where !wantedIndices.contains(index) {
+            guard let player = entry.player else { held[index] = nil; continue }
             if keep.contains(index), !isKnownFailed(urlOf(index)) {
                 // Kept for the page just left or the one a back-swipe returns to: it waits silently.
-                prepareNeighbour(entry.player)
+                prepareNeighbour(player)
                 if reRanksKeptHolds, let currentIndex {
                     let rank: PoolPriority = index > currentIndex ? .viewerNext : .viewerPrev
-                    if rank != entry.priority, pool.reRank(key: entry.key, player: entry.player, from: entry.priority, to: rank) {
+                    if rank != entry.priority, pool.reRank(key: entry.key, player: player, from: entry.priority, to: rank) {
                         held[index]?.priority = rank
                     }
                 }
             } else {
-                pool.giveBack(key: entry.key, player: entry.player, priority: entry.priority)
+                pool.giveBack(key: entry.key, player: player, priority: entry.priority)
                 held[index] = nil
             }
         }
         for want in wanted {
             let key = keyOf(want.index)
             let current = held[want.index]
-            if let current, current.key == key, current.priority == want.priority {
-                if want.priority != .viewerPage { prepareNeighbour(current.player) }
+            if let current, let kept = current.player, current.key == key, current.priority == want.priority {
+                if want.priority != .viewerPage { prepareNeighbour(kept) }
                 continue
             }
             guard let url = mediaUsableURL(urlOf(want.index)) else { continue }
             let player = pool.borrow(key: key, url: url, priority: want.priority)
             // The new hold first, so the player is never freed in between.
-            if let current { pool.giveBack(key: current.key, player: current.player, priority: current.priority) }
+            if let current, let old = current.player { pool.giveBack(key: current.key, player: old, priority: current.priority) }
             held[want.index] = Held(key: key, player: player, priority: want.priority)
             // The current page takes its own player over (sound, play); neighbours wait.
             if want.priority != .viewerPage { prepareNeighbour(player) }

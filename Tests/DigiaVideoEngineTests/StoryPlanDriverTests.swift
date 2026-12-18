@@ -115,6 +115,32 @@ extension EngineTests {
             #expect(pool.heldKeys.isEmpty)
         }
 
+        // Guards `weak var player` in `StoryPlanDriver.Held`: a strong hold keeps an evicted player (and its
+        // AVPlayer) alive until the next update.
+        @Test("a player the pool destroys under memory pressure is freed at once, before the next update")
+        func evictedPlayerIsFreedAtOnce() {
+            let pool = pool(size: 4)
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            update(driver, at: 1, firstFrameShown: true)
+            weak var current: DigiaVideoPlayer?
+            weak var next: DigiaVideoPlayer?
+            do {
+                current = driver.heldPlayer(for: 1)
+                next = driver.heldPlayer(for: 2)
+            }
+            #expect(next != nil)
+
+            pool.onMemoryPressure()
+
+            #expect(pool.heldKeys == [key(1)], "the page on screen stays, the neighbours are evicted")
+            #expect(next == nil, "the destroyed neighbour is not kept by the driver")
+            #expect(current != nil, "the borrowed page on screen stays alive")
+            // The next update treats the destroyed hold as gone and borrows a fresh player.
+            update(driver, at: 1, firstFrameShown: true)
+            #expect(driver.heldIndices == [0, 1, 2])
+            driver.cancelAll()
+        }
+
         // Guards `prepareNeighbour` (pause and mute, no seek) for a kept and a ranked-down page.
         @Test("the page left waits paused and muted at its playhead, so swiping back resumes it (N9)")
         func pageLeftWaitsAtItsPlayhead() throws {
