@@ -320,6 +320,15 @@ public final class StoryPlanDriver {
     /// taken for it is given back. Off, the plan treats every link as it always did.
     public var usesNegativeCache = false
 
+    /// Opt-in. Where a page's player should open when the driver takes it from the pool for that
+    /// page: index to milliseconds, nil (or 0 or less) for the start. A reel that lost its player
+    /// and is borrowed again as a neighbour would otherwise prepare at 0 and be sought to where it
+    /// was left by the page later, a preroll wasted. Only a player at its start is moved: one that
+    /// kept its playhead keeps it. Off (nil), the driver opens every player where the pool puts it.
+    public var startOf: ((Int) -> Int64?)?
+
+    private var startWaits: [Int: NSKeyValueObservation] = [:]
+
     public init(
         pool: VideoPlayerPool,
         warm: @escaping @Sendable (String, MediaPrefetchKind, Int?) async -> Int,
@@ -345,6 +354,8 @@ public final class StoryPlanDriver {
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         warmed.removeAll()
+        startWaits.values.forEach { $0.invalidate() }
+        startWaits.removeAll()
         for entry in held.values {
             if let player = entry.player { pool.giveBack(key: entry.key, player: player, priority: entry.priority) }
         }
@@ -399,8 +410,34 @@ public final class StoryPlanDriver {
             // The new hold first, so the player is never freed in between.
             if let current, let old = current.player { pool.giveBack(key: current.key, player: old, priority: current.priority) }
             held[want.index] = Held(key: key, player: player, priority: want.priority)
+            openAtRememberedStart(player, index: want.index)
             // The current page takes its own player over (sound, play); neighbours wait.
             if want.priority != .viewerPage { prepareNeighbour(player) }
+        }
+    }
+
+    /// Puts a player the driver just took where `startOf` says, when it is still at its start. The
+    /// seek waits for the item to be ready.
+    private func openAtRememberedStart(_ player: DigiaVideoPlayer, index: Int) {
+        startWaits.removeValue(forKey: index)?.invalidate()
+        guard let startMs = startOf?(index), startMs > 0,
+              player.avPlayer.currentTime().seconds < 0.05, let item = player.avPlayer.currentItem
+        else { return }
+        if item.status == .readyToPlay {
+            player.seek(toMillis: startMs)
+            return
+        }
+        guard item.status == .unknown else { return }
+        startWaits[index] = item.observe(\.status, options: [.new]) { [weak self, weak player] item, _ in
+            guard item.status != .unknown else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.startWaits.removeValue(forKey: index)?.invalidate()
+                if item.status == .readyToPlay, let player, player.avPlayer.currentItem === item,
+                   player.avPlayer.currentTime().seconds < 0.05 {
+                    player.seek(toMillis: startMs)
+                }
+            }
         }
     }
 

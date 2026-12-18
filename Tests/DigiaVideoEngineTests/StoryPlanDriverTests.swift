@@ -463,6 +463,26 @@ extension EngineTests {
             driver.cancelAll()
         }
 
+        // Guards `openAtRememberedStart` and its call after `pool.borrow` in `updatePlayers`: a neighbour the driver
+        // takes for a reel that was left at 2 s opens there (the seek waits for the item), and with no `startOf`
+        // answer (or none set) the player stays where the pool puts it.
+        @Test("startOf opens a player the driver takes where the page was left; with no answer it stays at the start", .enabled(if: testkitAvailable, testkitSkipReason))
+        func startOfOpensATakenPlayerWhereThePageWasLeft() async throws {
+            let pool = pool(size: 4)
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            driver.startOf = { $0 == 2 ? 2_000 : nil }
+            driver.update(
+                actions: [.player(index: 1, priority: .viewerPage), .player(index: 2, priority: .viewerNext),
+                          .player(index: 3, priority: .viewerNext)],
+                urlOf: { stories[$0] }, isVideoOf: { _ in true }, keyOf: { key($0) })
+            let remembered = try #require(driver.heldPlayer(for: 2))
+            let fresh = try #require(driver.heldPlayer(for: 3))
+
+            #expect(await waitUntilEngine { remembered.avPlayer.currentTime().seconds >= 1.9 }, "opened where it was left")
+            #expect(fresh.avPlayer.currentTime().seconds < 0.5, "no answer: it stays at the start")
+            driver.cancelAll()
+        }
+
         // DRV-06
         // Guards the order in `updatePlayers`: `pool.borrow` of the new rank before `pool.giveBack` of the old.
         // Reversed, the player is freed in between and the free clears the observers of every holder, so a
