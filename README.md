@@ -24,6 +24,14 @@ AVFoundation loading requests through `MediaResourceLoader`.
   (`warmVideoBytes`, `MediaPrefetchKind`); `mediaUsableURL` and `mediaVideoItem`; and the debug
   snapshots (`VideoEngineDebug`).
 
+Opt-ins the reels surfaces use; each is off by default, so every other caller behaves as before:
+`VideoShowingSpec.usesNegativeCache` and `StoryPlanDriver.usesNegativeCache` (a link that failed
+with a 4xx other than 408, 429 and 416, or as an invalid URL, fails at once with no borrow and no
+request; the pool's `recordFailure` and `borrowUnlessKnownFailed`),
+`VideoShowingSpec.holdsFirstFrameForStartSeek` (the first-frame report waits for the start seek),
+`StoryPlanDriver.startOf` (where a player the driver takes opens, per page) and
+`StoryPlanDriver.reRanksKeptHolds` (kept holds are re-ranked as soon as the new page is named).
+
 All other implementation types remain module-internal. The package has no SDK, UI, or third-party
 dependencies.
 
