@@ -195,7 +195,22 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private let networkRetryDelay: TimeInterval
     private var spec: VideoShowingSpec?
     private var request: (key: String, url: URL, own: Bool)?
-    private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)?
+    private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)? {
+        didSet {
+            // The safety net follows the lease: one guard per held lease, disarmed with it.
+            guard let lease else {
+                leaseGuard?.disarm()
+                leaseGuard = nil
+                return
+            }
+            if let leaseGuard { leaseGuard.update(priority: lease.priority) } else {
+                leaseGuard = LeaseGuard(pool: pool, lease: lease)
+            }
+        }
+    }
+    /// Gives the pool hold back if this showing is deallocated while still holding it, which is
+    /// when its view left without `close()` (no `onDisappear`): nothing else would release it.
+    private var leaseGuard: LeaseGuard?
     /// Where the player was when decoder busy made the showing give it back; the next borrow
     /// resumes there.
     private var lostAtMs: Int64?
@@ -569,6 +584,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         watchRate(of: player.avPlayer)
         dataStall = Self.isWaitingForData(player.avPlayer)
         self.player = player
+        leaseGuard?.player = player
         if claiming { claimPlayback() }
         seekToStartIfReady()
         applyPlaying(wantsPlaying, byUser: false)
@@ -1250,4 +1266,46 @@ public func storyRailHandover(url: URL?, playing: Bool, key: String, pool: Video
         return nil
     }
     return StoryHandover(key: key, player: player, pool: pool)
+}
+
+/// The deinit safety net of `VideoShowing`'s pool hold. `VideoShowing` is main-actor and its
+/// `deinit` is not, so the give-back hops to the main actor carrying only the pool and the lease
+/// facts, never the showing. Idempotent: `disarm()` (every normal give-back) makes it a no-op, and
+/// the pool ignores a stale `giveBack` / `discard`.
+private final class LeaseGuard: @unchecked Sendable {
+    private let pool: VideoPlayerPool
+    private let key: String
+    private let own: Bool
+    private let eviction: UUID
+    private var priority: PoolPriority
+    private var armed = true
+    /// The player this lease was granted; set once the borrow has it. Weak: the pool owns it.
+    weak var player: DigiaVideoPlayer?
+
+    init(pool: VideoPlayerPool, lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)) {
+        self.pool = pool
+        key = lease.key
+        priority = lease.priority
+        eviction = lease.eviction
+        own = lease.own
+    }
+
+    func update(priority: PoolPriority) { self.priority = priority }
+    func disarm() { armed = false }
+
+    deinit {
+        guard armed else { return }
+        let (pool, key, priority, eviction, own, held) = (pool, key, priority, eviction, own, player)
+        Task { @MainActor in
+            pool.removeEvictionObserver(eviction, for: key)
+            // Only the player this showing held: the key may be another holder's by now.
+            guard let player = held, pool.heldPlayer(for: key) === player else { return }
+            if own {
+                player.pause()
+                pool.discard(key: key, player: player)
+            } else {
+                pool.giveBack(key: key, player: player, priority: priority)
+            }
+        }
+    }
 }

@@ -836,5 +836,34 @@ extension EngineTests {
             second.close()
             #expect(pool.heldKeys.isEmpty)
         }
+
+        // Guards `LeaseGuard`: a showing released without `close()` (its view never got
+        // `onDisappear`) still gives its hold back; one that was closed is untouched.
+        @Test("a showing deallocated while holding gives the hold back, with or without an own key")
+        func deallocatedShowingGivesHoldBack() async {
+            let pool = pool(size: 3)
+            var shared: VideoShowing? = showing(pool)
+            shared?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            var own: VideoShowing? = showing(pool)
+            own?.show(VideoShowingSpec(url: url(1), key: nil, autoplay: false))
+            #expect(pool.heldKeys.count == 2)
+            shared = nil
+            own = nil
+            #expect(await waitUntilEngine(timeout: 2) { pool.heldKeys.isEmpty }, "holds returned without close()")
+        }
+
+        @Test("a closed showing that is then deallocated does not give a second hold back")
+        func closedShowingDeallocationIsNoOp() async {
+            let pool = pool(size: 3)
+            var first: VideoShowing? = showing(pool)
+            first?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            first?.close()
+            first = nil
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            #expect(pool.heldKeys == ["k"], "the second showing keeps its hold")
+            second.close()
+        }
     }
 }
