@@ -1268,26 +1268,36 @@ public func storyRailHandover(url: URL?, playing: Bool, key: String, pool: Video
     return StoryHandover(key: key, player: player, pool: pool)
 }
 
-/// The deinit safety net of `VideoShowing`'s pool hold. `VideoShowing` is main-actor and its
-/// `deinit` is not, so the give-back hops to the main actor carrying only the pool and the lease
-/// facts, never the showing. Idempotent: `disarm()` (every normal give-back) makes it a no-op, and
-/// the pool ignores a stale `giveBack` / `discard`.
+/// The deinit safety net of `VideoShowing`'s pool hold, shared by every surface that shows video
+/// (stories, floaters, PiP, canvas video, reels). The showing is main-actor and its `deinit` is not.
+/// Released on the main thread (the normal case: SwiftUI drops its view model there) the hold goes
+/// back at once, so it cannot be the NEW holder's hold by the time it is given back. Released
+/// elsewhere, the give-back hops to the main actor carrying only the pool and the lease facts,
+/// never the showing, and is dropped when the key's hold was re-pointed meanwhile (`epoch`).
+/// Idempotent: `disarm()` (every normal give-back) makes it a no-op, and the pool ignores a stale
+/// `giveBack` / `discard`.
+///
+/// `@unchecked Sendable`: `priority`, `armed` and `player` are only written on the main actor, in
+/// step with the showing's lease, and the showing is the only owner when this is released.
 private final class LeaseGuard: @unchecked Sendable {
     private let pool: VideoPlayerPool
     private let key: String
     private let own: Bool
     private let eviction: UUID
+    private let epoch: UInt64?
     private var priority: PoolPriority
     private var armed = true
     /// The player this lease was granted; set once the borrow has it. Weak: the pool owns it.
     weak var player: DigiaVideoPlayer?
 
+    @MainActor
     init(pool: VideoPlayerPool, lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)) {
         self.pool = pool
         key = lease.key
         priority = lease.priority
         eviction = lease.eviction
         own = lease.own
+        epoch = pool.holdEpoch(for: lease.key)
     }
 
     func update(priority: PoolPriority) { self.priority = priority }
@@ -1295,17 +1305,29 @@ private final class LeaseGuard: @unchecked Sendable {
 
     deinit {
         guard armed else { return }
-        let (pool, key, priority, eviction, own, held) = (pool, key, priority, eviction, own, player)
-        Task { @MainActor in
-            pool.removeEvictionObserver(eviction, for: key)
-            // Only the player this showing held: the key may be another holder's by now.
-            guard let player = held, pool.heldPlayer(for: key) === player else { return }
-            if own {
-                player.pause()
-                pool.discard(key: key, player: player)
-            } else {
-                pool.giveBack(key: key, player: player, priority: priority)
+        let (pool, key, priority, eviction, own, epoch, held) = (pool, key, priority, eviction, own, epoch, player)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                Self.giveBack(pool, key, priority, eviction, own, epoch, held)
             }
+        } else {
+            Task { @MainActor in Self.giveBack(pool, key, priority, eviction, own, epoch, held) }
+        }
+    }
+
+    @MainActor
+    private static func giveBack(
+        _ pool: VideoPlayerPool, _ key: String, _ priority: PoolPriority, _ eviction: UUID, _ own: Bool,
+        _ epoch: UInt64?, _ held: DigiaVideoPlayer?
+    ) {
+        pool.removeEvictionObserver(eviction, for: key)
+        // A re-point since (another holder took the key at a new URL) ended this hold already.
+        guard let player = held, pool.holdEpoch(for: key) == epoch else { return }
+        if own {
+            player.pause()
+            pool.discard(key: key, player: player)
+        } else {
+            pool.giveBack(key: key, player: player, priority: priority)
         }
     }
 }

@@ -102,6 +102,9 @@ public final class VideoPlayerPool: @unchecked Sendable {
         var url: URL
         let player: DigiaVideoPlayer
         var seq: UInt64
+        /// Which incarnation of the key's hold this is: new for every holder created and for every
+        /// re-point (the other holders' holds end then), so a late give-back can tell it is stale.
+        var epoch: UInt64 = 0
         /// One rank per current hold.
         var holds: [PoolPriority]
         /// Where the player resumes after its idle item was let go; taken once by `takeResumeMs`.
@@ -222,6 +225,7 @@ public final class VideoPlayerPool: @unchecked Sendable {
                 // The other holders' URL is gone: their holds end and they are told (R2-06c).
                 existing.holds = []
             }
+            if repointed { existing.epoch = nextEpoch() }
             existing.seq = seq
             existing.holds.append(priority)
             holders[key] = existing
@@ -246,12 +250,12 @@ public final class VideoPlayerPool: @unchecked Sendable {
                 reused.player.avPlayer.seek(to: .zero)
             }
             // Otherwise the same key and URL: it resumes where it was (N2).
-            holders[key] = Holder(url: url, player: reused.player, seq: seq, holds: [priority], resumeMs: resumeMs, keptMs: evictedMs)
+            holders[key] = Holder(url: url, player: reused.player, seq: seq, epoch: nextEpoch(), holds: [priority], resumeMs: resumeMs, keptMs: evictedMs)
             VideoEngineDebug.log("pool borrow key=\(key) rank=\(priority) reused free player of \(reused.key) url=\(VideoEngineDebug.describe(url))")
             return reused.player
         }
         let player = makePlayer(makeItem(url))
-        holders[key] = Holder(url: url, player: player, seq: seq, holds: [priority], keptMs: evictedMs)
+        holders[key] = Holder(url: url, player: player, seq: seq, epoch: nextEpoch(), holds: [priority], keptMs: evictedMs)
         VideoEngineDebug.log("pool borrow key=\(key) rank=\(priority) new player url=\(VideoEngineDebug.describe(url)) live=\(livePlayerCount)")
         return player
     }
@@ -589,6 +593,15 @@ public final class VideoPlayerPool: @unchecked Sendable {
 
     /// The player `key` holds, if any. The story rail hands it to the viewer.
     @MainActor public func heldPlayer(for key: String) -> DigiaVideoPlayer? { holders[key]?.player }
+
+    private var epochCounter: UInt64 = 0
+    private func nextEpoch() -> UInt64 {
+        epochCounter &+= 1
+        return epochCounter
+    }
+
+    /// The incarnation of `key`'s hold now (see `Holder.epoch`); nil when the key is not held.
+    @MainActor func holdEpoch(for key: String) -> UInt64? { holders[key]?.epoch }
 
     // MARK: - Test seams
 

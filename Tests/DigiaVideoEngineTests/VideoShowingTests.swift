@@ -840,7 +840,7 @@ extension EngineTests {
         // Guards `LeaseGuard`: a showing released without `close()` (its view never got
         // `onDisappear`) still gives its hold back; one that was closed is untouched.
         @Test("a showing deallocated while holding gives the hold back, with or without an own key")
-        func deallocatedShowingGivesHoldBack() async {
+        func deallocatedShowingGivesHoldBack() {
             let pool = pool(size: 3)
             var shared: VideoShowing? = showing(pool)
             shared?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
@@ -849,11 +849,11 @@ extension EngineTests {
             #expect(pool.heldKeys.count == 2)
             shared = nil
             own = nil
-            #expect(await waitUntilEngine(timeout: 2) { pool.heldKeys.isEmpty }, "holds returned without close()")
+            #expect(pool.heldKeys.isEmpty, "holds returned without close(), at once on the main thread")
         }
 
         @Test("a closed showing that is then deallocated does not give a second hold back")
-        func closedShowingDeallocationIsNoOp() async {
+        func closedShowingDeallocationIsNoOp() {
             let pool = pool(size: 3)
             var first: VideoShowing? = showing(pool)
             first?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
@@ -861,9 +861,78 @@ extension EngineTests {
             second.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
             first?.close()
             first = nil
-            try? await Task.sleep(nanoseconds: 100_000_000)
             #expect(pool.heldKeys == ["k"], "the second showing keeps its hold")
             second.close()
         }
+
+        @Test("a showing deallocated, then another showing on the same key at a new url: the new hold is kept")
+        func deallocatedThenRepointedKeepsNewHold() async {
+            let pool = pool(size: 3)
+            var first: VideoShowing? = showing(pool)
+            first?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            first = nil
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(1), key: "k", autoplay: false))
+            // Lets any deferred give-back run before the check.
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            #expect(pool.heldKeys == ["k"])
+            #expect(pool.heldPlayer(for: "k") === second.player, "the new holder still owns its player")
+            second.close()
+        }
+
+        /// Off the main thread the give-back hops to the main actor; a key re-pointed meanwhile is
+        /// the new holder's and must not be given back.
+        @Test("a showing deallocated off the main thread does not end a hold taken before the hop")
+        func offMainDeallocationDoesNotEndNewHold() async {
+            let pool = pool(size: 3)
+            let box = ShowingBox(showing(pool))
+            box.showing?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            // Blocking, not a suspension: the main actor must not run the hop before the re-point.
+            dropOffMain(box)
+            // The main actor has not run the hop yet: the key is re-pointed first.
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(1), key: "k", autoplay: false))
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            #expect(pool.heldKeys == ["k"])
+            #expect(pool.heldPlayer(for: "k") === second.player, "the new holder still owns its player")
+            second.close()
+        }
+
+        @Test("a showing off the main thread, never re-pointed, still gives its hold back")
+        func offMainDeallocationGivesHoldBack() async {
+            let pool = pool(size: 3)
+            let box = ShowingBox(showing(pool))
+            box.showing?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            dropOffMain(box)
+            #expect(await waitUntilEngine(timeout: 2) { pool.heldKeys.isEmpty }, "the hop gave the hold back")
+        }
+
+        @Test("a showing re-ranked up and then deallocated gives back at the new rank")
+        func reRankedShowingDeallocationGivesHoldBack() {
+            let pool = pool(size: 3)
+            var video: VideoShowing? = showing(pool)
+            video?.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerNext, autoplay: false))
+            video?.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerPage, autoplay: false))
+            video = nil
+            #expect(pool.heldKeys.isEmpty, "a stale rank would be ignored by the pool and leak the hold")
+        }
     }
+}
+
+/// Lets a test drop the last reference to a showing from another thread.
+private final class ShowingBox: @unchecked Sendable {
+    var showing: VideoShowing?
+    init(_ showing: VideoShowing) { self.showing = showing }
+}
+
+/// Drops the box's showing on a real second thread (GCD's `sync` would run it on the caller) and
+/// waits without suspending, so the main actor runs nothing meanwhile.
+private func dropOffMain(_ box: ShowingBox) {
+    let done = DispatchSemaphore(value: 0)
+    let thread = Thread {
+        box.showing = nil
+        done.signal()
+    }
+    thread.start()
+    done.wait()
 }
