@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0] - 2026-12-21
+
+- Re-rank a pooled video player in place and let opted-in Reels playback remember unavailable links for the session. Transient HTTP failures remain retryable.
+- Let opted-in prewarming continue around an unavailable page and resume prepared playback from its saved position.
+- Support responsive seeking during an opted-in drag and exact seeking on release.
+- Return abandoned player leases to the pool and detach video layers when a player is released.
+
 ## [1.0.2] - 2026-12-14
 
 ### Improvements
