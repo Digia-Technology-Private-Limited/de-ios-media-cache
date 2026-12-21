@@ -390,6 +390,39 @@ extension EngineTests {
             VideoShowing(pool: pool, spinnerDelay: 10)
         }
 
+        // Fails if: `show` stops writing the showing's own level when its hold moves up (`reRankLease` in
+        // `VideoShowing.show`): the story plan driver muted the neighbour behind its back, nothing else
+        // puts the authored level back, and the page plays muted with no claim. The loop is written there
+        // too, on a driver that un-loops (the Android one does).
+        @Test("a neighbour the plan driver muted becomes the page unmuted, looping and owning the sound")
+        func aPromotedNeighbourIsUnmutedAndOwnsTheSound() async throws {
+            let pool = pool()
+            let video = showing(pool)
+            var neighbour = audible("n", priority: .viewerNext)
+            neighbour.autoplay = false
+            neighbour.loop = true
+            video.show(neighbour)
+            let player = try #require(await waitForPlayer(video))
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            driver.update(
+                actions: [.player(index: 0, priority: .viewerNext)], urlOf: { _ in movie },
+                isVideoOf: { _ in true }, keyOf: { _ in "n" })
+            player.setLooping(false)
+            #expect(player.avPlayer.isMuted, "the driver muted it behind the showing's back")
+            #expect(await waitUntilEngine { player.hasAudioTrack })
+
+            var page = neighbour
+            page.priority = .viewerPage
+            page.autoplay = true
+            video.show(page)
+
+            #expect(await waitUntilEngine { video.ownsSound }, "the page claims the sound")
+            #expect(!player.avPlayer.isMuted)
+            #expect(player.looping)
+            #expect(pool.priority(of: "n") == .viewerPage)
+            video.close(); driver.cancelAll()
+        }
+
         // Scenario 3B: the second video to start pauses the first (`PlaybackOwner`), which lets the
         // sound go itself. Fails if: the paused first keeps the sound, or is muted and told as if it
         // played on beside the second.

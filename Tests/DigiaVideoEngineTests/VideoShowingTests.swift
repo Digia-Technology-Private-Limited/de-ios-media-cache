@@ -261,6 +261,33 @@ extension EngineTests {
             video.close()
         }
 
+        // Guards the `seekPending` hold at the top of `frameShown` and the `frameShown()` call at the end of the
+        // start seek's completion: a reel that returns to an evicted player must not drop its still for frame 0.
+        @Test("opted in, no first frame is reported before the start seek lands; off, it is reported at once", .enabled(if: testkitAvailable, testkitSkipReason))
+        func firstFrameWaitsForTheStartSeek() async throws {
+            for optedIn in [true, false] {
+                let pool = pool(size: 1)
+                let video = showing(pool)
+                var playheadAtFirstFrame: [Double] = []
+                video.onFirstFrame = { playheadAtFirstFrame.append(video.player?.avPlayer.currentTime().seconds ?? -1) }
+                var spec = VideoShowingSpec(url: movie, key: "a", autoplay: false, startMs: 2_000)
+                spec.holdsFirstFrameForStartSeek = optedIn
+                video.show(spec)
+
+                // The view reports its first frame while the start seek is still pending (the item is not ready).
+                video.frameShown()
+                if optedIn {
+                    #expect(playheadAtFirstFrame.isEmpty, "held while the start seek is pending")
+                    #expect(await waitUntilEngine { !playheadAtFirstFrame.isEmpty }, "reported by the seek's completion")
+                    #expect(playheadAtFirstFrame.first.map { $0 >= 1.9 } == true, "and only after it landed: \(playheadAtFirstFrame)")
+                } else {
+                    #expect(playheadAtFirstFrame.count == 1, "off: reported at once, before the seek")
+                }
+                #expect(video.firstFrameShown)
+                video.close()
+            }
+        }
+
         // SHOW-15 (the `onGiveUp` assertion below)
         // Guards `releasePlayer()` in `fail` and the `failure == nil` once-guard.
         @Test("rule 6: a failure gives the player back at once and reports once")
@@ -284,6 +311,95 @@ extension EngineTests {
             #expect(failing.state == .failed(.player(.http(404))))
             #expect(pool.heldKeys.isEmpty)
             failing.close()
+        }
+
+        // Guards `pool.reRank` and the `self.lease = ...` that follows it in `reRankLease`: without the
+        // first the pool keeps the old rank; without the second `close` gives back a hold of the old
+        // rank, which the pool no longer has, and the new one is never freed.
+        @Test("a changed rank moves the hold in place: the same player, no new first frame, and close frees the new hold")
+        func aChangedRankMovesTheHoldInPlace() throws {
+            let pool = pool(size: 3)
+            let video = showing(pool)
+            var firstFrames = 0
+            var gaveUp = 0
+            video.onFirstFrame = { firstFrames += 1 }
+            video.onGiveUp = { gaveUp += 1 }
+            video.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerNext, autoplay: false))
+            let player = try #require(video.player)
+            video.frameShown()
+
+            video.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerPage, autoplay: false))
+            video.frameShown()
+
+            #expect(video.player === player)
+            #expect(pool.priority(of: "a") == .viewerPage)
+            #expect(firstFrames == 1, "the first frame is not shown again: nothing was reopened")
+            #expect(gaveUp == 0)
+
+            video.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerPrev, autoplay: false))
+            #expect(pool.priority(of: "a") == .viewerPrev)
+            video.close()
+            #expect(pool.heldKeys.isEmpty, "close gave back the hold it has now, not the one it opened with")
+        }
+
+        // Guards `fail`'s `pool.recordFailure` and the `usesNegativeCache` branch of `attemptBorrow`: a 404
+        // met by a showing that did not opt in is what an opted-in one is refused with, and one that did
+        // not opt in still tries the link. A 5xx is never remembered.
+        @Test("rule 6: an opted-in showing fails at once for a link that failed with a 4xx; one that did not opt in tries it")
+        func optedInShowingFailsAtOnceForAKnownFailure() throws {
+            let pool = pool(size: 3)
+            let met = showing(pool)
+            met.show(VideoShowingSpec(url: url(0), key: "a"))
+            met.videoPlayer(try #require(met.player), didFail: .http(404), error: nil)
+            let serverError = showing(pool)
+            serverError.show(VideoShowingSpec(url: url(1), key: "s"))
+            serverError.videoPlayer(try #require(serverError.player), didFail: .http(503), error: nil)
+
+            var failures: [VideoShowingFailure] = []
+            let optedIn = showing(pool)
+            optedIn.onFailure = { failures.append($0) }
+            var spec = VideoShowingSpec(url: url(0), key: "b")
+            spec.usesNegativeCache = true
+            optedIn.show(spec)
+
+            #expect(failures == [.player(.http(404))])
+            #expect(optedIn.player == nil)
+            #expect(pool.heldKeys.isEmpty, "nothing was borrowed")
+
+            let plain = showing(pool)
+            plain.show(VideoShowingSpec(url: url(0), key: "c"))
+            #expect(plain.player != nil, "not opted in: the link is tried again")
+
+            let retried = showing(pool)
+            var retriedSpec = VideoShowingSpec(url: url(1), key: "r")
+            retriedSpec.usesNegativeCache = true
+            retried.show(retriedSpec)
+            #expect(retried.player != nil, "a 5xx is not remembered, even for an opted-in showing")
+
+            // P1r1-01/02: the key is the full URL. A 403 on a signed link does not block the re-signed
+            // one, and a 429 is not remembered at all.
+            let signed = showing(pool)
+            signed.show(VideoShowingSpec(url: url(2) + "?sig=one", key: "g"))
+            signed.videoPlayer(try #require(signed.player), didFail: .http(403), error: nil)
+            let throttled = showing(pool)
+            throttled.show(VideoShowingSpec(url: url(3), key: "t"))
+            throttled.videoPlayer(try #require(throttled.player), didFail: .http(429), error: nil)
+            var resignedSpec = VideoShowingSpec(url: url(2) + "?sig=two", key: "g2")
+            resignedSpec.usesNegativeCache = true
+            let resigned = showing(pool)
+            resigned.show(resignedSpec)
+            #expect(resigned.player != nil, "a re-signed link is a new link")
+            var sameSpec = VideoShowingSpec(url: url(2) + "?sig=one", key: "g3")
+            sameSpec.usesNegativeCache = true
+            let same = showing(pool)
+            same.show(sameSpec)
+            #expect(same.player == nil, "the identical link is refused at once")
+            var throttledSpec = VideoShowingSpec(url: url(3), key: "t2")
+            throttledSpec.usesNegativeCache = true
+            let again = showing(pool)
+            again.show(throttledSpec)
+            #expect(again.player != nil, "a 429 is not remembered")
+            plain.close(); retried.close(); resigned.close(); again.close()
         }
 
         // Guards `pool.giveBack` in `releaseLease`, and `discard` for an own key.
@@ -720,5 +836,103 @@ extension EngineTests {
             second.close()
             #expect(pool.heldKeys.isEmpty)
         }
+
+        // Guards `LeaseGuard`: a showing released without `close()` (its view never got
+        // `onDisappear`) still gives its hold back; one that was closed is untouched.
+        @Test("a showing deallocated while holding gives the hold back, with or without an own key")
+        func deallocatedShowingGivesHoldBack() {
+            let pool = pool(size: 3)
+            var shared: VideoShowing? = showing(pool)
+            shared?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            var own: VideoShowing? = showing(pool)
+            own?.show(VideoShowingSpec(url: url(1), key: nil, autoplay: false))
+            #expect(pool.heldKeys.count == 2)
+            shared = nil
+            own = nil
+            #expect(pool.heldKeys.isEmpty, "holds returned without close(), at once on the main thread")
+        }
+
+        @Test("a closed showing that is then deallocated does not give a second hold back")
+        func closedShowingDeallocationIsNoOp() {
+            let pool = pool(size: 3)
+            var first: VideoShowing? = showing(pool)
+            first?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            first?.close()
+            first = nil
+            #expect(pool.heldKeys == ["k"], "the second showing keeps its hold")
+            second.close()
+        }
+
+        @Test("a showing deallocated, then another showing on the same key at a new url: the new hold is kept")
+        func deallocatedThenRepointedKeepsNewHold() async {
+            let pool = pool(size: 3)
+            var first: VideoShowing? = showing(pool)
+            first?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            first = nil
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(1), key: "k", autoplay: false))
+            // Lets any deferred give-back run before the check.
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            #expect(pool.heldKeys == ["k"])
+            #expect(pool.heldPlayer(for: "k") === second.player, "the new holder still owns its player")
+            second.close()
+        }
+
+        /// Off the main thread the give-back hops to the main actor; a key re-pointed meanwhile is
+        /// the new holder's and must not be given back.
+        @Test("a showing deallocated off the main thread does not end a hold taken before the hop")
+        func offMainDeallocationDoesNotEndNewHold() async {
+            let pool = pool(size: 3)
+            let box = ShowingBox(showing(pool))
+            box.showing?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            // Blocking, not a suspension: the main actor must not run the hop before the re-point.
+            dropOffMain(box)
+            // The main actor has not run the hop yet: the key is re-pointed first.
+            let second = showing(pool)
+            second.show(VideoShowingSpec(url: url(1), key: "k", autoplay: false))
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            #expect(pool.heldKeys == ["k"])
+            #expect(pool.heldPlayer(for: "k") === second.player, "the new holder still owns its player")
+            second.close()
+        }
+
+        @Test("a showing off the main thread, never re-pointed, still gives its hold back")
+        func offMainDeallocationGivesHoldBack() async {
+            let pool = pool(size: 3)
+            let box = ShowingBox(showing(pool))
+            box.showing?.show(VideoShowingSpec(url: url(0), key: "k", autoplay: false))
+            dropOffMain(box)
+            #expect(await waitUntilEngine(timeout: 2) { pool.heldKeys.isEmpty }, "the hop gave the hold back")
+        }
+
+        @Test("a showing re-ranked up and then deallocated gives back at the new rank")
+        func reRankedShowingDeallocationGivesHoldBack() {
+            let pool = pool(size: 3)
+            var video: VideoShowing? = showing(pool)
+            video?.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerNext, autoplay: false))
+            video?.show(VideoShowingSpec(url: url(0), key: "a", priority: .viewerPage, autoplay: false))
+            video = nil
+            #expect(pool.heldKeys.isEmpty, "a stale rank would be ignored by the pool and leak the hold")
+        }
     }
+}
+
+/// Lets a test drop the last reference to a showing from another thread.
+private final class ShowingBox: @unchecked Sendable {
+    var showing: VideoShowing?
+    init(_ showing: VideoShowing) { self.showing = showing }
+}
+
+/// Drops the box's showing on a real second thread (GCD's `sync` would run it on the caller) and
+/// waits without suspending, so the main actor runs nothing meanwhile.
+private func dropOffMain(_ box: ShowingBox) {
+    let done = DispatchSemaphore(value: 0)
+    let thread = Thread {
+        box.showing = nil
+        done.signal()
+    }
+    thread.start()
+    done.wait()
 }

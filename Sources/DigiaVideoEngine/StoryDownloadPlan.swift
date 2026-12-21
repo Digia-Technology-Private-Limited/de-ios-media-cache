@@ -12,7 +12,8 @@ import Network
 /// and byte actions in serving order.
 ///
 /// - `n` gets a player (`PoolPriority.onScreen`).
-/// - If the first frame has not shown, nothing else: neighbour work waits for it.
+/// - If the first frame has not shown, nothing else: neighbour work waits for it (unless the
+///   caller opted in to "first frame or gave up" and the current story gave up).
 /// - Slow network: first bytes of `n+1` only.
 /// - `n` last: player `n-1` (`viewerPrev`), first bytes of `n-2`.
 /// - Otherwise: player `n+1` (`viewerNext`), first bytes of `n+2`, player `n-1`, first bytes of `n-2`.
@@ -51,10 +52,33 @@ public enum StoryDownloadPlan {
         rangeSupported: Bool = true,
         meteredNetwork: Bool = false
     ) -> [Action] {
+        plan(
+            stories: stories, currentIndex: currentIndex, firstFrameShown: firstFrameShown,
+            slowNetwork: slowNetwork, rangeSupported: rangeSupported, meteredNetwork: meteredNetwork,
+            currentGaveUp: false
+        )
+    }
+
+    /// `plan` for a caller that opted in to "first frame or gave up" (reels): `currentGaveUp` is
+    /// true when the current story's showing failed or its link has a recorded failure
+    /// (`pool.recordedFailure(for:) != nil`, only on a surface that set
+    /// `StoryPlanDriver.usesNegativeCache`). Such a page never draws a frame, so it counts as
+    /// settled and the neighbours get their holds and warms as after a first frame, instead of
+    /// stalling behind a page the person cannot play. `currentGaveUp: false` is exactly the plan
+    /// above, which is what every caller that does not opt in gets.
+    public static func plan(
+        stories: [Item],
+        currentIndex: Int,
+        firstFrameShown: Bool,
+        slowNetwork: Bool,
+        rangeSupported: Bool = true,
+        meteredNetwork: Bool = false,
+        currentGaveUp: Bool
+    ) -> [Action] {
         guard !stories.isEmpty, stories.indices.contains(currentIndex) else { return [] }
         var actions: [Action] = []
         actions.append(playerOrWholeFile(stories: stories, index: currentIndex, priority: .viewerPage))
-        if !firstFrameShown { return actions }
+        if !firstFrameShown && !currentGaveUp { return actions }
         // An origin without Range sends whole files: on a slow or metered network no page but the
         // one on screen is downloaded, neither by a prepared player nor by a warm.
         if !rangeSupported, slowNetwork || meteredNetwork { return actions }
@@ -159,8 +183,9 @@ extension SlowNetworkSource {
 /// `slowDownstreamKbps`; an unknown signal votes nothing. `isExpensive` (any cellular link or
 /// hotspot) is accepted but does not vote: it says what the link costs, not how fast it is, and
 /// counting it kept the plan to the current page's player on every mobile-data connection,
-/// 5G included, so every swipe started cold. A genuinely slow mobile link is caught by the
-/// measurement instead. Android adds the OS link rate; iOS exposes none (platform limit), so
+/// 5G included, so every swipe started cold. The stories viewer catches a slow mobile link by the
+/// measurement (`PathSlowNetworkSource` notes each warm); a caller may supply a `SlowNetworkSource`
+/// with no measurement (reels do), and then a link counts as slow only in Low Data Mode. Android adds the OS link rate; iOS exposes none (platform limit), so
 /// that vote does not exist here. Kept free of `NWPath` itself so tests pin the rule without
 /// constructing a path (`NWPath` has no public initializer).
 public func slowNetworkFor(
@@ -269,8 +294,10 @@ public let storyFirstBytes = 512 * 1_024
 public final class StoryPlanDriver {
     private struct Held {
         let key: String
-        let player: DigiaVideoPlayer
-        let priority: PoolPriority
+        /// Weak: the pool owns the player. A hold the pool took back (memory pressure, a re-point) must not keep a
+        /// destroyed player alive until the next update.
+        weak var player: DigiaVideoPlayer?
+        var priority: PoolPriority
     }
 
     private let pool: VideoPlayerPool
@@ -282,6 +309,26 @@ public final class StoryPlanDriver {
     private var tasks: [Int: Task<Void, Never>] = [:]
     private var warmed: Set<Int> = []
     private var held: [Int: Held] = [:]
+
+    /// Opt-in. A `keepPlayersFor` hold moves to the rank its page has now, so it never keeps the rank
+    /// it had when it was held: the page just left is `viewerPrev` (or `viewerNext` after a swipe
+    /// back) as soon as the new page is named, not only once that page shows a frame. Off, a kept
+    /// hold keeps its old rank, as before. Needs the plan to name the current page's player.
+    public var reRanksKeptHolds = false
+
+    /// Opt-in to the pool's session negative cache (`VideoPlayerPool.recordFailure`): a link that
+    /// failed with an HTTP 4xx or as an invalid URL is not held and not warmed, and a hold already
+    /// taken for it is given back. Off, the plan treats every link as it always did.
+    public var usesNegativeCache = false
+
+    /// Opt-in. Where a page's player should open when the driver takes it from the pool for that
+    /// page: index to milliseconds, nil (or 0 or less) for the start. A reel that lost its player
+    /// and is borrowed again as a neighbour would otherwise prepare at 0 and be sought to where it
+    /// was left by the page later, a preroll wasted. Only a player at its start is moved: one that
+    /// kept its playhead keeps it. Off (nil), the driver opens every player where the pool puts it.
+    public var startOf: ((Int) -> Int64?)?
+
+    private var startWaits: [Int: NSKeyValueObservation] = [:]
 
     public init(
         pool: VideoPlayerPool,
@@ -308,7 +355,11 @@ public final class StoryPlanDriver {
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         warmed.removeAll()
-        held.values.forEach { pool.giveBack(key: $0.key, player: $0.player, priority: $0.priority) }
+        startWaits.values.forEach { $0.invalidate() }
+        startWaits.removeAll()
+        for entry in held.values {
+            if let player = entry.player { pool.giveBack(key: entry.key, player: player, priority: entry.priority) }
+        }
         held.removeAll()
     }
 
@@ -323,37 +374,71 @@ public final class StoryPlanDriver {
         actions: [StoryDownloadPlan.Action], urlOf: (Int) -> String, keyOf: (Int) -> String, keep: Set<Int>
     ) {
         // A hold the pool took back (eviction, re-point) is gone already.
-        for (index, entry) in held where pool.heldPlayer(for: entry.key) !== entry.player {
+        for (index, entry) in held where entry.player == nil || pool.heldPlayer(for: entry.key) !== entry.player {
             held[index] = nil
         }
         var wanted: [(index: Int, priority: PoolPriority)] = []
         for action in actions {
-            if case let .player(index, priority) = action { wanted.append((index, priority)) }
+            if case let .player(index, priority) = action, !isKnownFailed(urlOf(index)) { wanted.append((index, priority)) }
         }
         let wantedIndices = Set(wanted.map(\.index))
+        let currentIndex = wanted.first { $0.priority == .viewerPage }?.index
         for (index, entry) in held where !wantedIndices.contains(index) {
-            if keep.contains(index) {
+            guard let player = entry.player else { held[index] = nil; continue }
+            if keep.contains(index), !isKnownFailed(urlOf(index)) {
                 // Kept for the page just left or the one a back-swipe returns to: it waits silently.
-                prepareNeighbour(entry.player)
+                prepareNeighbour(player)
+                if reRanksKeptHolds, let currentIndex {
+                    let rank: PoolPriority = index > currentIndex ? .viewerNext : .viewerPrev
+                    if rank != entry.priority, pool.reRank(key: entry.key, player: player, from: entry.priority, to: rank) {
+                        held[index]?.priority = rank
+                    }
+                }
             } else {
-                pool.giveBack(key: entry.key, player: entry.player, priority: entry.priority)
+                pool.giveBack(key: entry.key, player: player, priority: entry.priority)
                 held[index] = nil
             }
         }
         for want in wanted {
             let key = keyOf(want.index)
             let current = held[want.index]
-            if let current, current.key == key, current.priority == want.priority {
-                if want.priority != .viewerPage { prepareNeighbour(current.player) }
+            if let current, let kept = current.player, current.key == key, current.priority == want.priority {
+                if want.priority != .viewerPage { prepareNeighbour(kept) }
                 continue
             }
             guard let url = mediaUsableURL(urlOf(want.index)) else { continue }
             let player = pool.borrow(key: key, url: url, priority: want.priority)
             // The new hold first, so the player is never freed in between.
-            if let current { pool.giveBack(key: current.key, player: current.player, priority: current.priority) }
+            if let current, let old = current.player { pool.giveBack(key: current.key, player: old, priority: current.priority) }
             held[want.index] = Held(key: key, player: player, priority: want.priority)
+            openAtRememberedStart(player, index: want.index)
             // The current page takes its own player over (sound, play); neighbours wait.
             if want.priority != .viewerPage { prepareNeighbour(player) }
+        }
+    }
+
+    /// Puts a player the driver just took where `startOf` says, when it is still at its start. The
+    /// seek waits for the item to be ready.
+    private func openAtRememberedStart(_ player: DigiaVideoPlayer, index: Int) {
+        startWaits.removeValue(forKey: index)?.invalidate()
+        guard let startMs = startOf?(index), startMs > 0,
+              player.avPlayer.currentTime().seconds < 0.05, let item = player.avPlayer.currentItem
+        else { return }
+        if item.status == .readyToPlay {
+            player.seek(toMillis: startMs)
+            return
+        }
+        guard item.status == .unknown else { return }
+        startWaits[index] = item.observe(\.status, options: [.new]) { [weak self, weak player] item, _ in
+            guard item.status != .unknown else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.startWaits.removeValue(forKey: index)?.invalidate()
+                if item.status == .readyToPlay, let player, player.avPlayer.currentItem === item,
+                   player.avPlayer.currentTime().seconds < 0.05 {
+                    player.seek(toMillis: startMs)
+                }
+            }
         }
     }
 
@@ -364,14 +449,22 @@ public final class StoryPlanDriver {
         player.setMuted(true)
     }
 
+    /// Whether an opted-in plan (`usesNegativeCache`) must leave this link alone.
+    private func isKnownFailed(_ url: String) -> Bool {
+        guard usesNegativeCache, let usable = mediaUsableURL(url) else { return false }
+        return pool.recordedFailure(for: usable) != nil
+    }
+
     private func updateBytes(actions: [StoryDownloadPlan.Action], urlOf: (Int) -> String, isVideoOf: (Int) -> Bool) {
         var wanted: [Int: (url: String, kind: MediaPrefetchKind, bytes: Int?)] = [:]
         for action in actions {
             switch action {
             case let .firstBytes(index):
-                wanted[index] = (urlOf(index), .video, storyFirstBytes)
+                if !isKnownFailed(urlOf(index)) { wanted[index] = (urlOf(index), .video, storyFirstBytes) }
             case let .wholeFile(index):
-                wanted[index] = isVideoOf(index) ? (urlOf(index), .video, nil) : (urlOf(index), .image, nil)
+                if !isKnownFailed(urlOf(index)) {
+                    wanted[index] = isVideoOf(index) ? (urlOf(index), .video, nil) : (urlOf(index), .image, nil)
+                }
             case .player:
                 break
             }

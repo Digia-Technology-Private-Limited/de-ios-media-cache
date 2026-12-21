@@ -115,6 +115,32 @@ extension EngineTests {
             #expect(pool.heldKeys.isEmpty)
         }
 
+        // Guards `weak var player` in `StoryPlanDriver.Held`: a strong hold keeps an evicted player (and its
+        // AVPlayer) alive until the next update.
+        @Test("a player the pool destroys under memory pressure is freed at once, before the next update")
+        func evictedPlayerIsFreedAtOnce() {
+            let pool = pool(size: 4)
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            update(driver, at: 1, firstFrameShown: true)
+            weak var current: DigiaVideoPlayer?
+            weak var next: DigiaVideoPlayer?
+            do {
+                current = driver.heldPlayer(for: 1)
+                next = driver.heldPlayer(for: 2)
+            }
+            #expect(next != nil)
+
+            pool.onMemoryPressure()
+
+            #expect(pool.heldKeys == [key(1)], "the page on screen stays, the neighbours are evicted")
+            #expect(next == nil, "the destroyed neighbour is not kept by the driver")
+            #expect(current != nil, "the borrowed page on screen stays alive")
+            // The next update treats the destroyed hold as gone and borrows a fresh player.
+            update(driver, at: 1, firstFrameShown: true)
+            #expect(driver.heldIndices == [0, 1, 2])
+            driver.cancelAll()
+        }
+
         // Guards `prepareNeighbour` (pause and mute, no seek) for a kept and a ranked-down page.
         @Test("the page left waits paused and muted at its playhead, so swiping back resumes it (N9)")
         func pageLeftWaitsAtItsPlayhead() throws {
@@ -437,6 +463,26 @@ extension EngineTests {
             driver.cancelAll()
         }
 
+        // Guards `openAtRememberedStart` and its call after `pool.borrow` in `updatePlayers`: a neighbour the driver
+        // takes for a reel that was left at 2 s opens there (the seek waits for the item), and with no `startOf`
+        // answer (or none set) the player stays where the pool puts it.
+        @Test("startOf opens a player the driver takes where the page was left; with no answer it stays at the start", .enabled(if: testkitAvailable, testkitSkipReason))
+        func startOfOpensATakenPlayerWhereThePageWasLeft() async throws {
+            let pool = pool(size: 4)
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            driver.startOf = { $0 == 2 ? 2_000 : nil }
+            driver.update(
+                actions: [.player(index: 1, priority: .viewerPage), .player(index: 2, priority: .viewerNext),
+                          .player(index: 3, priority: .viewerNext)],
+                urlOf: { stories[$0] }, isVideoOf: { _ in true }, keyOf: { key($0) })
+            let remembered = try #require(driver.heldPlayer(for: 2))
+            let fresh = try #require(driver.heldPlayer(for: 3))
+
+            #expect(await waitUntilEngine { remembered.avPlayer.currentTime().seconds >= 1.9 }, "opened where it was left")
+            #expect(fresh.avPlayer.currentTime().seconds < 0.5, "no answer: it stays at the start")
+            driver.cancelAll()
+        }
+
         // DRV-06
         // Guards the order in `updatePlayers`: `pool.borrow` of the new rank before `pool.giveBack` of the old.
         // Reversed, the player is freed in between and the free clears the observers of every holder, so a
@@ -465,6 +511,65 @@ extension EngineTests {
             arriving.replace(item: AVPlayerItem(url: URL(string: "https://plan.test/probe2.mp4")!))
             #expect(watchLeaving.resets == 1 && watchArriving.resets == 1, "both watchers are still registered")
             driver.cancelAll()
+        }
+
+        // Guards the `reRanksKeptHolds` branch of `updatePlayers`, and its direction: the page just left is
+        // behind the new page after a swipe on, and ahead of it after a swipe back. Off, a kept hold keeps
+        // the rank it had.
+        @Test("a kept hold takes the rank its page has now: behind after a swipe on, ahead after a swipe back")
+        func aKeptHoldTakesTheRankItsPageHasNow() {
+            let pool = pool(size: 4)
+            let driver = StoryPlanDriver(pool: pool, warm: { _, _, _ in 0 })
+            let plain = StoryPlanDriver(pool: self.pool(size: 4), warm: { _, _, _ in 0 })
+            driver.reRanksKeptHolds = true
+
+            update(driver, at: 1, firstFrameShown: true)
+            update(driver, at: 2, firstFrameShown: false)
+            #expect(pool.priority(of: key(1)) == .viewerPrev, "page 1 was left to the next page")
+            update(driver, at: 2, firstFrameShown: true)
+            update(driver, at: 1, firstFrameShown: false)
+            #expect(pool.priority(of: key(2)) == .viewerNext, "page 2 was left back to the previous page")
+            #expect(pool.priority(of: key(1)) == .viewerPage)
+
+            update(plain, at: 1, firstFrameShown: true)
+            update(plain, at: 2, firstFrameShown: false)
+            #expect(plain.heldIndices == [1, 2])
+            driver.cancelAll(); plain.cancelAll()
+        }
+
+        // Guards `isKnownFailed` in `updatePlayers` and `updateBytes`: an opted-in plan neither holds nor
+        // warms a link the pool remembers as failed, and gives back a hold it took before the link failed;
+        // a plan that did not opt in does both as before.
+        @Test("an opted-in plan neither holds nor warms a link that failed with a 4xx, and lets go of one it held")
+        func anOptedInPlanSkipsAKnownFailure() async {
+            let probe = WarmProbe(immediate: storyFirstBytes)
+            let pool = pool(size: 4)
+            let optedIn = driver(probe, pool: pool)
+            optedIn.usesNegativeCache = true
+            let window: [StoryDownloadPlan.Action] = [
+                .player(index: 1, priority: .viewerPage), .player(index: 2, priority: .viewerNext),
+                .firstBytes(index: 3), .player(index: 0, priority: .viewerPrev),
+            ]
+            pool.recordFailure(.player(.http(403)), for: URL(string: remote[3])!)
+            pool.recordFailure(.player(.http(503)), for: URL(string: remote[0])!)
+            apply(optedIn, window)
+            #expect(optedIn.heldIndices == [0, 1, 2])
+
+            pool.recordFailure(.player(.http(404)), for: URL(string: remote[2])!)
+            apply(optedIn, window)
+            await settle()
+
+            #expect(optedIn.heldIndices == [0, 1], "page 2 is let go; page 0 failed with a 5xx, which is not remembered")
+            #expect(pool.heldKeys == [key(0), key(1)])
+            #expect(!probe.started.contains(remote[3]), "the 403 link is not warmed")
+
+            let plainProbe = WarmProbe(immediate: storyFirstBytes)
+            let plain = driver(plainProbe, pool: self.pool(size: 4))
+            apply(plain, window)
+            await settle()
+            #expect(plain.heldIndices == [0, 1, 2])
+            #expect(plainProbe.started == [remote[3]])
+            optedIn.cancelAll(); plain.cancelAll()
         }
 
         // DRV-08

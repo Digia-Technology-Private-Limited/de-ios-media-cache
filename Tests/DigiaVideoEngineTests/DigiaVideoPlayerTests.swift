@@ -109,6 +109,23 @@ extension EngineTests {
             _ = await waitUntilEngine(timeout: 0.1) { false }
         }
 
+        // Guards the `exact` branch of the tolerance in `seek(toMillis:exact:)`: a drag seeks loose (half a second
+        // either side), a release and the plain `seek(toMillis:)` stay exact, and both share one path.
+        @Test("a loose seek gives the AVPlayer half a second of tolerance; the plain seek and an exact one give none")
+        func seekToleranceFollowsExact() {
+            let player = DigiaVideoPlayer()
+            player.replace(item: item("seek"))
+
+            player.seek(toMillis: 3_000)
+            #expect(player.lastSeekTolerance == .zero, "the plain seek stays exact")
+            player.seek(toMillis: 3_000, exact: false)
+            #expect(player.lastSeekTolerance == DigiaVideoPlayer.looseSeekTolerance)
+            #expect(player.lastSeekTolerance.seconds == 0.5)
+            player.seek(toMillis: 3_000, exact: true)
+            #expect(player.lastSeekTolerance == .zero, "a release is exact again")
+            player.release()
+        }
+
         // Guards `isCurrent(item)` in `statusChanged`: the old item's failure, arriving after the
         // re-point, is not the new item's.
         @Test("a re-point drops the old item's late failure")
@@ -287,6 +304,21 @@ extension EngineTests {
         private final class ReadyLayer: AVPlayerLayer {
             var ready = true
             override var isReadyForDisplay: Bool { ready }
+        }
+
+        // Guards the `layer.player = nil` loop in `release()`: a view not yet updated keeps its layer, and a
+        // layer that still points at the destroyed player keeps its AVPlayer alive.
+        @Test("release() detaches the layers it was drawn in, so they no longer point at the destroyed AVPlayer")
+        func releaseDetachesLayers() {
+            let layer = AVPlayerLayer()
+            let player = DigiaVideoPlayer()
+            player.attach(layer: layer)
+            #expect(layer.player === player.avPlayer)
+            player.release()
+            // The detach is observable only through the layer: the AVPlayer can outlive the wrapper for
+            // a while in-process (AVFoundation holds it), so "the AVPlayer is freed" is not deterministic.
+            // A layer still pointing at it is what keeps a destroyed player alive.
+            #expect(layer.player == nil)
         }
 
         // Guards the item check in `layerBecameReady` (R2-04): a readiness change read for the old

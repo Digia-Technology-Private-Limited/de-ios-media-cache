@@ -23,6 +23,17 @@ public struct VideoShowingSpec: Equatable {
     /// Whether something better than a spinner shows before the first frame (a usable still, or a
     /// bare view whose caller draws its own). Only when not does the spinner come.
     public var hasStill: Bool
+    /// Opts in to the pool's session negative cache (`VideoPlayerPool.recordFailure`): a link that
+    /// failed with a remembered HTTP 4xx (not 408, 429, 416) or as an invalid URL fails at once with that failure, with no
+    /// borrow and no request. Off, the link is tried as always. Set after `init`, so the
+    /// initializer is unchanged.
+    public var usesNegativeCache = false
+    /// Opts in to holding the first-frame report while the start seek (`startMs`, a kept playhead)
+    /// is pending or in flight: `frameShown()` then waits, and the seek's completion reports it.
+    /// Without it a player that opens at 0 and is sought a moment later shows frame 0 first (the
+    /// still is dropped for it) and then jumps. Off, the report is immediate, as always. Set after
+    /// `init`, so the initializer is unchanged.
+    public var holdsFirstFrameForStartSeek = false
 
     public init(
         url: String, key: String? = nil, priority: PoolPriority = .onScreen, loop: Bool = false,
@@ -43,7 +54,7 @@ public struct VideoShowingSpec: Equatable {
 }
 
 /// Why a showing failed. Each SDK maps it to its own health cause.
-public enum VideoShowingFailure: Equatable, Sendable {
+public enum VideoShowingFailure: Error, Equatable, Sendable {
     /// The URL is not usable; nothing was borrowed.
     case invalidURL
     /// The player's failure. Never `.network`: a network failure waits and tries again (rule 11).
@@ -97,6 +108,8 @@ public enum VideoShowingState: Equatable {
 /// 6. Failure: the player goes back at once; `onFailure` once per opened URL. HTTP and decode
 ///    failures, and an unusable URL, fail so; a network failure does not, before the first frame
 ///    or after it (rule 11). A cached head plays offline before that wait begins (the range cache).
+///    An HTTP 4xx or an invalid URL is also remembered by the pool (`recordFailure`); a spec that
+///    opts in (`usesNegativeCache`) fails at once with the remembered failure, with no borrow.
 /// 7. `close` gives back the hold (or discards a player of its own key).
 /// 8. `setAppActive(false)` pauses what wants to play; `true` resumes only that.
 /// 9. `showSpinner` after `spinnerDelay` with no first frame, only without a still, and never for
@@ -182,7 +195,22 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     private let networkRetryDelay: TimeInterval
     private var spec: VideoShowingSpec?
     private var request: (key: String, url: URL, own: Bool)?
-    private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)?
+    private var lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)? {
+        didSet {
+            // The safety net follows the lease: one guard per held lease, disarmed with it.
+            guard let lease else {
+                leaseGuard?.disarm()
+                leaseGuard = nil
+                return
+            }
+            if let leaseGuard { leaseGuard.update(priority: lease.priority) } else {
+                leaseGuard = LeaseGuard(pool: pool, lease: lease)
+            }
+        }
+    }
+    /// Gives the pool hold back if this showing is deallocated while still holding it, which is
+    /// when its view left without `close()` (no `onDisappear`): nothing else would release it.
+    private var leaseGuard: LeaseGuard?
     /// Where the player was when decoder busy made the showing give it back; the next borrow
     /// resumes there.
     private var lostAtMs: Int64?
@@ -222,6 +250,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     /// A start seek waits for the item to be ready, or is on its way: the player starts once it
     /// lands, so it never plays on from where the pool left it, nor from 0.
     private var seekPending = false
+    /// `frameShown()` came while the start seek was pending and the spec holds the report for it.
+    private var frameShownWaitsForSeek = false
     private(set) var pendingStartMs: Int64?
     private(set) var wantsPlaying = false
     private var appPaused = false
@@ -323,13 +353,23 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
     }
 
     /// Mount and update in one: a new URL or key closes the old showing and opens the new one;
-    /// otherwise the spec's loop, mute, volume and autoplay apply to the player held.
+    /// otherwise the spec's loop, mute, volume and autoplay apply to the player held. A changed
+    /// `priority` moves the pool hold to the new rank in place (`VideoPlayerPool.reRank`): the same
+    /// player, no reopen and no new first frame. A showing that moves up (a held neighbour that
+    /// becomes the page) writes its own mute, volume and loop again and claims its sound: the story
+    /// plan driver mutes the neighbours it keeps ready behind the showing's back, and nothing else
+    /// would put the authored level back.
     public func show(_ spec: VideoShowingSpec) {
         guard let old = self.spec, old.url == spec.url, old.key == spec.key else {
             open(spec)
             return
         }
         self.spec = spec
+        if reRankLease(to: spec.priority) {
+            silencedByOther = false
+            writeLevel(of: player, volume: spec.volume, muted: spec.muted)
+            player?.setLooping(spec.loop)
+        }
         if old.loop != spec.loop { player?.setLooping(spec.loop) }
         var soundTurnedOn = false
         if old.volume != spec.volume || old.muted != spec.muted {
@@ -342,9 +382,24 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         syncSound(userAction: soundTurnedOn)
     }
 
+    /// Moves the held lease to `priority`. True when it moved up, which is when its level is
+    /// written again; a showing with no player has no lease, and borrows at the spec's rank later.
+    private func reRankLease(to priority: PoolPriority) -> Bool {
+        guard let lease, let player, lease.priority != priority,
+              pool.reRank(key: lease.key, player: player, from: lease.priority, to: priority) else { return false }
+        self.lease = (lease.key, priority, lease.eviction, lease.own)
+        return priority < lease.priority
+    }
+
     /// The view drew the player's first frame.
     public func frameShown() {
         guard !firstFrameShown, failure == nil, let player else { return }
+        // Opted in: the frame of the start position is the first one to show, not frame 0 before it.
+        if seekPending, spec?.holdsFirstFrameForStartSeek == true {
+            frameShownWaitsForSeek = true
+            return
+        }
+        frameShownWaitsForSeek = false
         firstFrameShown = true
         showSpinner = false
         spinnerTask?.cancel()
@@ -496,7 +551,17 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
             refreshState()
             refreshStallSpinner()
         }
-        let player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
+        let player: DigiaVideoPlayer
+        if spec.usesNegativeCache {
+            switch pool.borrowUnlessKnownFailed(key: request.key, url: request.url, priority: spec.priority) {
+            case let .success(granted): player = granted
+            case let .failure(known):
+                fail(known)
+                return
+            }
+        } else {
+            player = pool.borrow(key: request.key, url: request.url, priority: spec.priority)
+        }
         lostPlayer = false
         let eviction = pool.observeEviction(of: request.key) { [weak self] in self?.evicted() }
         lease = (request.key, spec.priority, eviction, request.own)
@@ -519,6 +584,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         watchRate(of: player.avPlayer)
         dataStall = Self.isWaitingForData(player.avPlayer)
         self.player = player
+        leaseGuard?.player = player
         if claiming { claimPlayback() }
         seekToStartIfReady()
         applyPlaying(wantsPlaying, byUser: false)
@@ -544,6 +610,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
                 guard let self, self.player === video, self.seekPending else { return }
                 self.seekPending = false
                 self.applyPlaying(self.wantsPlaying, byUser: false)
+                if self.frameShownWaitsForSeek { self.frameShown() }
             }
         }
     }
@@ -578,6 +645,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         lease = nil
         player = nil
         seekPending = false
+        frameShownWaitsForSeek = false
         pendingStartMs = nil
         itemWasReady = false
     }
@@ -672,6 +740,7 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
         lease = nil
         player = nil
         seekPending = false
+        frameShownWaitsForSeek = false
         pendingStartMs = nil
         itemWasReady = false
         firstFrameShown = false
@@ -726,6 +795,8 @@ public final class VideoShowing: ObservableObject, DigiaVideoPlayerObserver {
 
     private func fail(_ cause: VideoShowingFailure) {
         guard failure == nil else { return }
+        // Every showing records, whether or not it opted in; only an opted-in one reads it (P2).
+        if let url = request?.url { pool.recordFailure(cause, for: url) }
         failure = cause
         showSpinner = false
         spinnerTask?.cancel()
@@ -1195,4 +1266,68 @@ public func storyRailHandover(url: URL?, playing: Bool, key: String, pool: Video
         return nil
     }
     return StoryHandover(key: key, player: player, pool: pool)
+}
+
+/// The deinit safety net of `VideoShowing`'s pool hold, shared by every surface that shows video
+/// (stories, floaters, PiP, canvas video, reels). The showing is main-actor and its `deinit` is not.
+/// Released on the main thread (the normal case: SwiftUI drops its view model there) the hold goes
+/// back at once, so it cannot be the NEW holder's hold by the time it is given back. Released
+/// elsewhere, the give-back hops to the main actor carrying only the pool and the lease facts,
+/// never the showing, and is dropped when the key's hold was re-pointed meanwhile (`epoch`).
+/// Idempotent: `disarm()` (every normal give-back) makes it a no-op, and the pool ignores a stale
+/// `giveBack` / `discard`.
+///
+/// `@unchecked Sendable`: `priority`, `armed` and `player` are only written on the main actor, in
+/// step with the showing's lease, and the showing is the only owner when this is released.
+private final class LeaseGuard: @unchecked Sendable {
+    private let pool: VideoPlayerPool
+    private let key: String
+    private let own: Bool
+    private let eviction: UUID
+    private let epoch: UInt64?
+    private var priority: PoolPriority
+    private var armed = true
+    /// The player this lease was granted; set once the borrow has it. Weak: the pool owns it.
+    weak var player: DigiaVideoPlayer?
+
+    @MainActor
+    init(pool: VideoPlayerPool, lease: (key: String, priority: PoolPriority, eviction: UUID, own: Bool)) {
+        self.pool = pool
+        key = lease.key
+        priority = lease.priority
+        eviction = lease.eviction
+        own = lease.own
+        epoch = pool.holdEpoch(for: lease.key)
+    }
+
+    func update(priority: PoolPriority) { self.priority = priority }
+    func disarm() { armed = false }
+
+    deinit {
+        guard armed else { return }
+        let (pool, key, priority, eviction, own, epoch, held) = (pool, key, priority, eviction, own, epoch, player)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                Self.giveBack(pool, key, priority, eviction, own, epoch, held)
+            }
+        } else {
+            Task { @MainActor in Self.giveBack(pool, key, priority, eviction, own, epoch, held) }
+        }
+    }
+
+    @MainActor
+    private static func giveBack(
+        _ pool: VideoPlayerPool, _ key: String, _ priority: PoolPriority, _ eviction: UUID, _ own: Bool,
+        _ epoch: UInt64?, _ held: DigiaVideoPlayer?
+    ) {
+        pool.removeEvictionObserver(eviction, for: key)
+        // A re-point since (another holder took the key at a new URL) ended this hold already.
+        guard let player = held, pool.holdEpoch(for: key) == epoch else { return }
+        if own {
+            player.pause()
+            pool.discard(key: key, player: player)
+        } else {
+            pool.giveBack(key: key, player: player, priority: priority)
+        }
+    }
 }
